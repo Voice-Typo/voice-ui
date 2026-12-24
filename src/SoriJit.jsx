@@ -101,6 +101,15 @@ function resolveMicGain() {
 }
 const MIC_GAIN = resolveMicGain();
 
+// ?mono=mix|L|R|loud — 인식(서버)에 보낼 채널. 기본 mix = (L+R)/2, 기존 동작 그대로.
+// 바이노럴 마이크에서는 다운믹스가 포먼트를 흐릴 수 있어 단일 채널이 나을 수 있다 —
+// 자세한 근거는 아래 pcmNode 연결부 주석 참조. loud 는 큰 쪽을 자동으로 고른다.
+function resolveMonoSrc() {
+  const v = new URLSearchParams(location.search).get('mono');
+  return (v === 'L' || v === 'R' || v === 'loud') ? v : 'mix';
+}
+const MONO_SRC = resolveMonoSrc();
+
 // ?wind=1 — 입김을 "터뜨리기" 대신 "밀어내기"로. 기본 꺼짐.
 // 바람 세기(windK)에 비례해 방울을 원점 반대 방향으로 가속한다. 약하면 살짝 밀렸다
 // 부유 코드의 속도 추종이 되돌리고, 세면 flying 이 서서 벽 반사를 무시하고 화면 밖으로
@@ -523,7 +532,25 @@ export default class SoriJit extends React.Component {
             this._pcmRms = d.rms;
           }
         };
-        src.connect(this.pcmNode);
+        // ── 인식에 쓸 채널 고르기 (?mono=) ──
+        // 기본은 mix — (L+R)/2 다운믹스로, 단일 마이크 시절과 동일한 기존 동작이다.
+        // 바이노럴 마이크에서는 이게 불리할 수 있다. 한쪽에 서면 실측 L 0.0156 / R 0.0008
+        // (26dB 차)이라 다운믹스는 사실상 "큰 쪽 ÷ 2" — 6dB 를 그냥 버리면서, 반대쪽의
+        // 그림자진 신호와 지연된 복사본을 섞는다. 귀 모양 캡슐은 입사각에 따라 응답이 크게
+        // 달라지므로 그 혼합이 F1/F2 를 흐리고, 아~어는 정확히 그 둘로 갈리는 쌍이다.
+        // L/R 은 그 채널 하나만, loud 는 큰 쪽을 골라 보낸다(아래 pickChannel).
+        if((MONO_SRC === 'L' || MONO_SRC === 'R') && this.splitter){
+          this.splitter.connect(this.pcmNode, MONO_SRC === 'L' ? 0 : 1);
+        } else if(MONO_SRC === 'loud' && this.splitter){
+          // 좌/우에 게인을 하나씩 달아 같은 입력 포트로 합친다 — 한쪽이 0 이면 합은 나머지 하나다.
+          this.chGainL = this.ac.createGain(); this.chGainL.gain.value = 1;
+          this.chGainR = this.ac.createGain(); this.chGainR.gain.value = 0;
+          this.splitter.connect(this.chGainL, 0); this.splitter.connect(this.chGainR, 1);
+          this.chGainL.connect(this.pcmNode); this.chGainR.connect(this.pcmNode);
+          this._chPick = 'L';
+        } else {
+          src.connect(this.pcmNode);
+        }
         // Chrome 은 destination 까지 연결돼야 그래프를 구동한다. 게인 0 으로 물려 소리는 내지 않는다(하울링 방지).
         const sink = this.ac.createGain(); sink.gain.value = 0;
         this.pcmNode.connect(sink); sink.connect(this.ac.destination);
@@ -769,6 +796,20 @@ export default class SoriJit extends React.Component {
     this.panFresh = true;
   }
 
+  // ?mono=loud 전용 — 서버로 보낼 채널을 큰 쪽으로 바꾼다.
+  // ⚠️ 발성 중에는 절대 바꾸지 않는다. 모음 한가운데서 채널이 바뀌면 포먼트가 통째로 튀어
+  // 분절·오인식을 만든다. 또 1.4배(약 3dB) 이상 확실히 클 때만 바꿔, 가운데에 섰을 때
+  // 두 채널을 왔다 갔다 하지 않게 한다. 전환은 20ms 램프로 클릭음을 피한다.
+  pickChannel(voiced){
+    if(!this.chGainL || !this.chGainR || voiced || !this.panFresh) return;
+    const want = (this.rmsR > this.rmsL*1.4) ? 'R' : (this.rmsL > this.rmsR*1.4 ? 'L' : null);
+    if(!want || want === this._chPick) return;
+    this._chPick = want;
+    const t = this.ac.currentTime;
+    this.chGainL.gain.setTargetAtTime(want === 'L' ? 1 : 0, t, 0.02);
+    this.chGainR.gain.setTargetAtTime(want === 'R' ? 1 : 0, t, 0.02);
+  }
+
   // rms → 정규화 세기 (0~1 일상, 1~2 헤드룸)
   // 피치처럼 세기도 화자 고유 기준(lvlRef)에 상대적으로 잰다 — 절대 dB 고정 앵커였을 때는
   // 목소리가 큰 사람이 평소 톤으로만 말해도 항상 헤드룸(거의 최대 크기)에 들어가 버렸다.
@@ -973,6 +1014,7 @@ export default class SoriJit extends React.Component {
       }
       // 입김이 끝나고 300ms 지나면 다음 입김은 다시 스냅부터 시작한다(windLock 과 같은 기준).
       if(now - (this._blowOkT||0) > 300) this._panHeld = false;
+      this.pickChannel(voiced);   // ?mono=loud 일 때만 동작. 발성 중에는 바꾸지 않는다
       // ?diag=1 전용 — 네 조건을 각각 찍어 어디서 막히는지 드러낸다. 소리가 있을 때만, 150ms 간격.
       if(DIAG && this.rawRms > 0.004 && now - (this._diagT||0) > 150){
         this._diagT = now;
@@ -995,6 +1037,7 @@ export default class SoriJit extends React.Component {
           size:+(this.smoothSize||0).toFixed(2), lvlRef:(this.lvlRef!=null?+this.lvlRef.toFixed(1):null),
           dB:+(20*Math.log10(Math.max(this.rawRms,1e-7))).toFixed(1),
           warm:(this._voicedMs||0) < this.PITCH_REF_MS, windLock, gain:MIC_GAIN,
+          mono:MONO_SRC, chPick:(this._chPick||'-'),
           // ↓ 바이노럴 진단 — ch 가 2 가 아니면 방향은 영영 0 이다(마이크 선택 문제).
           ch:this.micCh, L:+this.rmsL.toFixed(4), R:+this.rmsR.toFixed(4), pan:(this.panRaw!=null?+this.panRaw.toFixed(2):null), panK:+this.panK.toFixed(2), panFresh:this.panFresh, panHeld:this._panHeld,
         });

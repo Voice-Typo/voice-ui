@@ -818,9 +818,6 @@ export default class SoriJit extends React.Component {
       }
       // 타자·박수 등 피치 없는 잡음 차단 — f0 가 있어야 발성으로 인정(250ms 여유)
       if(pitch>0) this.lastF0T = now;
-      const voiced = level > this.state.thresh && !this.state.calibrating && (now - (this.lastF0T||-1e9) < 250);
-      const _useWS = this.state.useRecogWS && !this.demo && this.recogFresh(now);
-      if(voiced) vowel = this.demo ? demoV : (_useWS ? this.wsVowel() : this.classifyVowel());
       // ── 바람(후~) 감지: 피치 없는 큰 소리가 BLOW_HOLD_MS 이상 이어지면 입김으로 본다 ──
       // 박수·타자는 짧아서 지속 조건에 걸러진다. 세기만큼 바람이 세지고(windK 0~1),
       // 방울은 drawSceneSource 에서 막대 고리 반대쪽으로 날려 화면 밖에서 사라진다.
@@ -828,6 +825,7 @@ export default class SoriJit extends React.Component {
       // 전부 바람이 됐는데, 크게 지르면 level 은 1 에 붙고(문턱 0.09) 피치는 클리핑으로 쉽게
       // 끊겨 발성이 바람으로 잡혔다. 실측: 진짜 입김 breathK 0.522~0.608 / 오작동 0.002~0.005
       // — 100배 차이라 BREATH_FLAT(0.25) 으로 양쪽 다 넉넉히 갈린다.
+      // ⚠️ 이 블록은 반드시 voiced 판정보다 **위에** 있어야 한다 — 아래 windLock 이 voiced 를 막는다.
       const breathy = !this.demo && !this.state.calibrating && pitch <= 0 && level > this.state.thresh*this.BLOW_GAIN && this.breathK > _breathFlat;
       // 입김은 세기가 자연히 출렁여서, 한 프레임만 조건을 벗어나도 250ms 누적이 0 으로
       // 초기화되면 사실상 성립하지 않는다(실측: level 0.07~0.29 가 문턱 0.09 를 들락거림).
@@ -835,6 +833,20 @@ export default class SoriJit extends React.Component {
       if(breathy){ if(!this._blowT0) this._blowT0 = now; this._blowOkT = now; }
       else if(now - (this._blowOkT||0) > 120) this._blowT0 = 0;
       const blowing = breathy && now - this._blowT0 > this.BLOW_HOLD_MS;
+      // ── 입김 동안에는 발성으로 치지 않는다 ──
+      // 입김에는 피치가 없는데 voiced 는 '마지막 피치 이후 250ms' 를 유예로 열어두므로,
+      // 말하다가 바로 불면 입김의 첫 250ms 가 발성으로 샌다. 크기는 피크 홀드(LVL_RELEASE=0)라
+      // 그 몇 프레임만으로 방울 크기가 영구히 커진다 — "바람 불 때 큰 방울이 생긴다"의 원인.
+      // breathy 한 프레임만 보면 입김의 시작·끝 가장자리가 또 새므로, 마지막 breathy 이후
+      // 300ms 와 바람이 아직 남아 있는 동안(windK)까지 잠근다. windK 는 아래에서 갱신되므로
+      // 여기서는 직전 프레임 값이고, 그게 맞다(바람이 잦아드는 꼬리를 덮어야 한다).
+      const windLock = (now - (this._blowOkT||0) < 300) || this.windK > 0.08;
+      const voiced = level > this.state.thresh && !this.state.calibrating && !windLock && (now - (this.lastF0T||-1e9) < 250);
+      const _useWS = this.state.useRecogWS && !this.demo && this.recogFresh(now);
+      if(voiced) vowel = this.demo ? demoV : (_useWS ? this.wsVowel() : this.classifyVowel());
+      // 입김이 인정되는 순간 만들던 방울은 즉시 확정해 띄운다 — 그래야 그 방울이 바람을 받아
+      // 날아간다. 안 그러면 endHold 동안 '형성 중' 상태로 제자리에 남아 바람을 안 받는다.
+      if(blowing && this.cur) this.finishBubble(now, W, H);
       // ?diag=1 전용 — 네 조건을 각각 찍어 어디서 막히는지 드러낸다. 소리가 있을 때만, 150ms 간격.
       if(DIAG && this.rawRms > 0.004 && now - (this._diagT||0) > 150){
         this._diagT = now;
@@ -852,6 +864,11 @@ export default class SoriJit extends React.Component {
           blowing,
           windK:+this.windK.toFixed(2),
           strength:+this.loudNorm(this.rawRms).toFixed(3),
+          // ↓ "작게 말해도 큰 방울" 진단용 — size 가 크기를 결정하고 lvlRef 가 그 기준이다.
+          // warm 이 true 면 아직 워밍업이라 loudNorm 이 세기와 무관하게 1.0 으로 고정된다.
+          size:+(this.smoothSize||0).toFixed(2), lvlRef:(this.lvlRef!=null?+this.lvlRef.toFixed(1):null),
+          dB:+(20*Math.log10(Math.max(this.rawRms,1e-7))).toFixed(1),
+          warm:(this._voicedMs||0) < this.PITCH_REF_MS, windLock,
         });
       }
       // 기존(터뜨리기)은 blowing 이 되는 순간 0.45 로 점프해 세기 차이가 뭉개진다.

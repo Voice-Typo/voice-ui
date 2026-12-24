@@ -80,6 +80,16 @@ function resolvePan() {
 }
 const PAN_OVERRIDE = resolvePan();
 
+// ?paninv=1 또는 -1 — 마이크 좌우와 화면 좌우의 부호. 기본 -1(마이크가 관람객을 마주 보는
+// 거울상 배치). 전시에서 마이크를 다르게 놓아 좌우가 뒤집히면 재배포 없이 이걸로 되돌린다.
+function resolvePanInvert() {
+  const v = new URLSearchParams(location.search).get('paninv');
+  if (v == null || v === '') return null;
+  const n = parseFloat(v);
+  return (n === 1 || n === -1) ? n : null;
+}
+const PAN_INVERT_OVERRIDE = resolvePanInvert();
+
 // ?wind=1 — 입김을 "터뜨리기" 대신 "밀어내기"로. 기본 꺼짐.
 // 바람 세기(windK)에 비례해 방울을 원점 반대 방향으로 가속한다. 약하면 살짝 밀렸다
 // 부유 코드의 속도 추종이 되돌리고, 세면 flying 이 서서 벽 반사를 무시하고 화면 밖으로
@@ -703,10 +713,14 @@ export default class SoriJit extends React.Component {
   PAN_SPAN = 0.5;       // panK 1.0 일 때 바람 원점이 화면 가장자리(0.0/1.0)까지 간다
   PAN_SMOOTH = 0.30;    // 입김 중 방향 추종 속도. 0.15 는 수렴에 약 200ms 걸려 느렸다
   PAN_MIN_SUM = 0.006;  // 좌우 합이 이보다 작으면 좌우비는 잡음비라 믿지 않는다
-  panK = 0;             // 걸어둔 방향 -1(왼쪽) ~ +1(오른쪽)
+  // 마이크 좌우 ↔ 화면 좌우의 부호. 바이노럴 마이크가 관람객을 마주 보고 있으면 거울상이라
+  // 마이크의 L 채널이 관람객 기준 오른쪽이 된다 — 실측으로 뒤집혀 있음을 확인했다.
+  // 전시에서 마이크를 다르게 놓으면 ?paninv=1 로 재배포 없이 되돌릴 수 있다.
+  PAN_INVERT = (PAN_INVERT_OVERRIDE != null) ? PAN_INVERT_OVERRIDE : -1;
+  panK = 0;             // 걸어둔 **화면 기준** 방향 -1(왼쪽) ~ +1(오른쪽). panRaw 에 PAN_INVERT 를 곱한 값
   panFresh = false;     // 이번 프레임에 실제로 측정이 갱신됐는가 (조용하면 false)
   _panHeld = false;     // 이번 입김에서 방향을 이미 잡았는가 (입김이 끝나면 풀린다)
-  panRaw = null;        // 이번 프레임에 잰 방향 (조용하면 null 유지)
+  panRaw = null;        // 이번 프레임에 잰 **마이크 기준** 방향 (조용하면 null 유지). 화면 기준은 panK
   rmsL = 0; rmsR = 0; micCh = 1;
 
   // 좌우 rms 를 재서 panRaw 를 갱신한다. 조용하면 갱신하지 않고 직전 값을 유지한다 —
@@ -924,8 +938,10 @@ export default class SoriJit extends React.Component {
       this.measurePan();
       if(PAN_OVERRIDE != null) this.panK = PAN_OVERRIDE;
       else if(breathy && this.panFresh){
-        if(!this._panHeld){ this.panK = this.panRaw; this._panHeld = true; }   // 새 입김 → 즉시 확정
-        else this.panK += (this.panRaw - this.panK)*this.PAN_SMOOTH;           // 같은 입김 안 → 부드럽게
+        // 여기서 마이크 기준(panRaw)을 화면 기준(panK)으로 바꾼다 — PAN_INVERT 주석 참조.
+        const _panT = this.panRaw * this.PAN_INVERT;
+        if(!this._panHeld){ this.panK = _panT; this._panHeld = true; }   // 새 입김 → 즉시 확정
+        else this.panK += (_panT - this.panK)*this.PAN_SMOOTH;           // 같은 입김 안 → 부드럽게
       }
       // 입김이 끝나고 300ms 지나면 다음 입김은 다시 스냅부터 시작한다(windLock 과 같은 기준).
       if(now - (this._blowOkT||0) > 300) this._panHeld = false;

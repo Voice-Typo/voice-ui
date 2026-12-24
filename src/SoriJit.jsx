@@ -68,6 +68,17 @@ function resolveThresh() {
   return (Number.isFinite(n) && n >= 0.01 && n <= 0.2) ? n : null;
 }
 const THRESH_OVERRIDE = resolveThresh();
+
+// ?wind=1 — 입김을 "터뜨리기" 대신 "밀어내기"로. 기본 꺼짐.
+// 바람 세기(windK)에 비례해 방울을 원점 반대 방향으로 가속한다. 약하면 살짝 밀렸다
+// 부유 코드의 속도 추종이 되돌리고, 세면 flying 이 서서 벽 반사를 무시하고 화면 밖으로
+// 나간 뒤 제거된다. 터뜨리기가 하던 "화면 비우기" 역할을 날아가며 대신한다.
+const WIND_BLOW = new URLSearchParams(location.search).get('wind') === '1';
+
+// 바람이 불어오는 원점 — 화면 폭·높이에 대한 비율. 방울은 이 점의 반대쪽으로 밀린다.
+// 단일 마이크라 방향 정보가 없어 화면 중앙 고정이다. 바이노럴 마이크로 입력 위치를
+// 받게 되면 이 값만 좌/우로 옮기면 된다.
+const WIND_ORIGIN = { x: 0.5, y: 0.5 };
 const RECOG_STALE_MS = 300;
 
 // 원본 x-dc 컴포넌트의 props 기본값
@@ -665,6 +676,8 @@ export default class SoriJit extends React.Component {
   }
 
   // 전시장(갤러리) 기준 — 마이크 바로 치지 않는 한 발화 문턱보다 또렷이 커야 바람으로 인정한다.
+  WIND_PUSH = 1.6;      // 바람 가속 계수 (?wind=1 전용). 크면 더 멀리 밀린다
+  WIND_FLY  = 0.25;     // windK 가 이보다 크면 벽 반사를 무시하고 화면 밖으로 날아간다
   BLOW_HOLD_MS = 250;   // 이만큼 이어져야 입김(바람)으로 인정 (180→250, 전시장 잡음 대비 보수화)
   BLOW_GAIN = 1.8;       // 발성 문턱(thresh)의 몇 배 이상이어야 하나 (1.3→1.8, 발성 문턱보다 확실히
                          // 커야 하지 근소하게 넘는 정도면 안 됨 — 관람객 말소리·현장 소음 오작동 방지)
@@ -829,7 +842,13 @@ export default class SoriJit extends React.Component {
           strength:+this.loudNorm(this.rawRms).toFixed(3),
         });
       }
-      const windT = blowing ? Math.min(1, 0.45 + this.loudNorm(this.rawRms)*0.6) : 0;
+      // 기존(터뜨리기)은 blowing 이 되는 순간 0.45 로 점프해 세기 차이가 뭉개진다.
+      // 날리기 모드에서는 그 바닥을 걷어내 약한 입김이 실제로 약하게 들어가도록 한다.
+      // 실측 loudNorm: 약 0.155 / 중 0.49 / 강 2.0(상한) → /2 하면 0.08 ~ 1.0.
+      const windT = blowing
+        ? (WIND_BLOW ? Math.min(1, this.loudNorm(this.rawRms)/2)
+                     : Math.min(1, 0.45 + this.loudNorm(this.rawRms)*0.6))
+        : 0;
       const _prevWindK = this.windK;
       this.windK += (windT - this.windK)*Math.min(1, dt/(windT > this.windK ? 60 : 220));
       // ⚠️ 임시 튜닝용 진단 로그 — windK 가 0.3 을 상향 돌파하는 순간만 찍는다. 전시 끝나면 지울 것.
@@ -1496,12 +1515,28 @@ bgRGB(t, P){
       // (Math.random()*90 항을 없애면 모든 방울이 같은 프레임에 한꺼번에 터진다 — 작가가 띄운
       // "한꺼번에 팡" 대안은 이 한 줄만 바꾸면 된다.)
       const wind = this.state.running ? this.windK : 0;
-      if(!b.dead && wind > 0.3 && !b.blown){
+      if(WIND_BLOW){
+        // 날리기: 원점 반대 방향으로 가속. 아래로 처지지 않도록 살짝 들어 올린다(-k*0.25).
+        // 잔해 기포(remnants)가 쓰던 식과 같은 형태다.
+        if(!b.dead && wind > 0.02){
+          const ox = W*WIND_ORIGIN.x, oy = H*WIND_ORIGIN.y;
+          const dx = b.x - ox, dy = b.y - oy, dl = Math.hypot(dx, dy) || 1;
+          const k = wind*this.WIND_PUSH*dt/16;
+          b.vx += (dx/dl)*k;
+          b.vy += (dy/dl)*k - k*0.25;
+          if(wind > this.WIND_FLY) b.flying = true;
+        }
+      } else if(!b.dead && wind > 0.3 && !b.blown){
         b.blown = true;
         b.blownAt = now;
         b.popAt = now + 90 + Math.random()*90;
       }
-      if(b.blown && !b.dead){
+      if(WIND_BLOW && b.flying && !b.dead){
+        // 날아가는 중 — 벽 반사를 거치지 않고 화면 밖으로 나가면 제거된다.
+        // (this.bubbles 는 매 프레임 b.gone 으로 걸러진다)
+        b.x += b.vx; b.y += b.vy;
+        if(b.x < -rad*2 || b.x > W+rad*2 || b.y < -rad*2 || b.y > H+rad*2) b.gone = true;
+      } else if(b.blown && !b.dead){
         // 밀려나지 않고 제자리에 머문다 — 부풀기(flinch)만 아래에서 갱신하고 터짐은
         // 위쪽 popAt 체크가 처리한다.
         const fuse = (b.popAt - b.blownAt) || 1;

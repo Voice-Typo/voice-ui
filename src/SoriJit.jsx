@@ -826,6 +826,7 @@ export default class SoriJit extends React.Component {
           heldMs: this._blowT0 ? Math.round(now - this._blowT0) : 0,
           blowing,
           windK:+this.windK.toFixed(2),
+          strength:+this.loudNorm(this.rawRms).toFixed(3),
         });
       }
       const windT = blowing ? Math.min(1, 0.45 + this.loudNorm(this.rawRms)*0.6) : 0;

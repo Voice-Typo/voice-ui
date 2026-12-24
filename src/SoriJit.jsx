@@ -649,6 +649,17 @@ export default class SoriJit extends React.Component {
   LVL_RELEASE = 0;    // 줄어들 때 0 = 완전 피크 홀드
   LVL_ADAPT = 0.12;    // 세기 기준(lvlRef)이 화자를 따라가는 속도(1/초) — BASE_ADAPT 와 같은 느낌으로, 발성 중에만, 아주 느리게
 
+  // 입김 전용 세기 — loudNorm 과 달리 상한이 없다.
+  // loudNorm 은 개인 기준 +12dB 에서 2.0 으로 포화하는데, 입김은 말소리보다 훨씬 크게
+  // 들어와 거의 다 천장에 붙는다(실측 rawRms 0.19 / 0.53 / 0.99 가 전부 strength 2).
+  // 그래서 개인 기준 대비 dB 를 그대로 쓰고 -10 ~ +24dB 를 0~1 로 편다.
+  // 실측 대응: 약 0.14 / 중 0.40 / 강 0.72 / 최대 1.00
+  windStrength(){
+    const L = 20*Math.log10(Math.max(this.rawRms, 1e-7));
+    const ref = (this.lvlRef != null) ? this.lvlRef : this.SIZE_DB_HI;
+    return Math.max(0, Math.min(1, (L - ref + 10) / 34));
+  }
+
   // rms → 정규화 세기 (0~1 일상, 1~2 헤드룸)
   // 피치처럼 세기도 화자 고유 기준(lvlRef)에 상대적으로 잰다 — 절대 dB 고정 앵커였을 때는
   // 목소리가 큰 사람이 평소 톤으로만 말해도 항상 헤드룸(거의 최대 크기)에 들어가 버렸다.
@@ -676,8 +687,9 @@ export default class SoriJit extends React.Component {
   }
 
   // 전시장(갤러리) 기준 — 마이크 바로 치지 않는 한 발화 문턱보다 또렷이 커야 바람으로 인정한다.
-  WIND_PUSH = 1.6;      // 바람 가속 계수 (?wind=1 전용). 크면 더 멀리 밀린다
-  WIND_FLY  = 0.25;     // windK 가 이보다 크면 벽 반사를 무시하고 화면 밖으로 날아간다
+  WIND_VMAX = 18;       // 바람 최대 속도 px/프레임 (?wind=1 전용). 세기 1.0 일 때 도달한다
+  WIND_PUSH = 0.18;     // 목표 속도로 수렴하는 속도. 크면 반응이 빠르고 뻣뻣하다
+  WIND_FLY  = 0.45;     // 세기가 이보다 크면 벽 반사를 무시하고 화면 밖으로 날아간다
   BLOW_HOLD_MS = 250;   // 이만큼 이어져야 입김(바람)으로 인정 (180→250, 전시장 잡음 대비 보수화)
   BLOW_GAIN = 1.8;       // 발성 문턱(thresh)의 몇 배 이상이어야 하나 (1.3→1.8, 발성 문턱보다 확실히
                          // 커야 하지 근소하게 넘는 정도면 안 됨 — 관람객 말소리·현장 소음 오작동 방지)
@@ -843,10 +855,10 @@ export default class SoriJit extends React.Component {
         });
       }
       // 기존(터뜨리기)은 blowing 이 되는 순간 0.45 로 점프해 세기 차이가 뭉개진다.
-      // 날리기 모드에서는 그 바닥을 걷어내 약한 입김이 실제로 약하게 들어가도록 한다.
-      // 실측 loudNorm: 약 0.155 / 중 0.49 / 강 2.0(상한) → /2 하면 0.08 ~ 1.0.
+      // 날리기 모드는 바닥 없이 windStrength() 를 그대로 쓴다 — loudNorm 은 개인 기준
+      // +12dB 에서 2.0 으로 포화해 강한 입김끼리 구분이 안 되므로 쓸 수 없다.
       const windT = blowing
-        ? (WIND_BLOW ? Math.min(1, this.loudNorm(this.rawRms)/2)
+        ? (WIND_BLOW ? this.windStrength()
                      : Math.min(1, 0.45 + this.loudNorm(this.rawRms)*0.6))
         : 0;
       const _prevWindK = this.windK;
@@ -1516,14 +1528,16 @@ bgRGB(t, P){
       // "한꺼번에 팡" 대안은 이 한 줄만 바꾸면 된다.)
       const wind = this.state.running ? this.windK : 0;
       if(WIND_BLOW){
-        // 날리기: 원점 반대 방향으로 가속. 아래로 처지지 않도록 살짝 들어 올린다(-k*0.25).
-        // 잔해 기포(remnants)가 쓰던 식과 같은 형태다.
+        // 날리기: 가속을 무한정 누적하지 않고 "목표 속도"로 수렴시킨다.
+        // 누적식은 약하게 불어도 1초면 평소 표류의 몇 배가 되어 세기 차이가 안 보였다.
+        // 이제 세기가 곧 도달 속도라, 약하면 느리게 밀리고 세면 빠르게 빠져나간다.
         if(!b.dead && wind > 0.02){
           const ox = W*WIND_ORIGIN.x, oy = H*WIND_ORIGIN.y;
           const dx = b.x - ox, dy = b.y - oy, dl = Math.hypot(dx, dy) || 1;
-          const k = wind*this.WIND_PUSH*dt/16;
-          b.vx += (dx/dl)*k;
-          b.vy += (dy/dl)*k - k*0.25;
+          const v = wind*this.WIND_VMAX;
+          const k = Math.min(1, this.WIND_PUSH*dt/16);
+          b.vx += ((dx/dl)*v - b.vx)*k;
+          b.vy += ((dy/dl)*v - b.vy - v*0.25)*k;   // 아래로 처지지 않게 살짝 들어 올린다
           if(wind > this.WIND_FLY) b.flying = true;
         }
       } else if(!b.dead && wind > 0.3 && !b.blown){

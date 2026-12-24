@@ -701,16 +701,18 @@ export default class SoriJit extends React.Component {
   // 크고 깨끗하게 나온다. ITD(시간차)는 17cm 간격이면 48kHz 에서 24샘플이라 상호상관이
   // 필요한데, 1차로는 비용만 늘고 얻을 게 없다.
   PAN_SPAN = 0.5;       // panK 1.0 일 때 바람 원점이 화면 가장자리(0.0/1.0)까지 간다
-  PAN_SMOOTH = 0.15;    // 입김 중 방향 추종 속도. 크면 빠르고 흔들린다
+  PAN_SMOOTH = 0.30;    // 입김 중 방향 추종 속도. 0.15 는 수렴에 약 200ms 걸려 느렸다
   PAN_MIN_SUM = 0.006;  // 좌우 합이 이보다 작으면 좌우비는 잡음비라 믿지 않는다
   panK = 0;             // 걸어둔 방향 -1(왼쪽) ~ +1(오른쪽)
+  panFresh = false;     // 이번 프레임에 실제로 측정이 갱신됐는가 (조용하면 false)
+  _panHeld = false;     // 이번 입김에서 방향을 이미 잡았는가 (입김이 끝나면 풀린다)
   panRaw = null;        // 이번 프레임에 잰 방향 (조용하면 null 유지)
   rmsL = 0; rmsR = 0; micCh = 1;
 
   // 좌우 rms 를 재서 panRaw 를 갱신한다. 조용하면 갱신하지 않고 직전 값을 유지한다 —
   // 입김이 잦아들 때 원점이 가운데로 끌려가면 날아가던 방울의 방향이 꺾인다.
   measurePan(){
-    if(!this.anL || !this.anR) return;
+    if(!this.anL || !this.anR){ this.panFresh = false; return; }
     this.anL.getFloatTimeDomainData(this.tbufL);
     this.anR.getFloatTimeDomainData(this.tbufR);
     const n = this.tbufL.length;
@@ -719,8 +721,10 @@ export default class SoriJit extends React.Component {
     this.rmsL = Math.sqrt(sl/n);
     this.rmsR = Math.sqrt(sr/n);
     const sum = this.rmsL + this.rmsR;
+    this.panFresh = false;
     if(sum < this.PAN_MIN_SUM) return;
     this.panRaw = (this.rmsR - this.rmsL) / sum;
+    this.panFresh = true;
   }
 
   // rms → 정규화 세기 (0~1 일상, 1~2 헤드룸)
@@ -910,11 +914,21 @@ export default class SoriJit extends React.Component {
       // 입김이 인정되는 순간 만들던 방울은 즉시 확정해 띄운다 — 그래야 그 방울이 바람을 받아
       // 날아간다. 안 그러면 endHold 동안 '형성 중' 상태로 제자리에 남아 바람을 안 받는다.
       if(blowing && this.cur) this.finishBubble(now, W, H);
-      // 입김 방향 — 입김이 인정되는 동안에만 따라가고, 끝나면 그 방향을 걸어둔다.
-      // 말소리로 방향을 갱신하지 않는 이유: 관람객은 화면을 보며 말하지만 입김은 겨냥해서 분다.
+      // ── 입김 방향 ──
+      // blowing(250ms 지속 확인) 을 기다리면 안 된다. 그 사이 windK 가 이미 방울을 밀어내고
+      // WIND_FLY 를 넘으면 flying 이 서서 떠나 버리므로, 방울이 **직전 입김의 방향**으로
+      // 날아간 뒤에야 방향이 맞는다. 실측: 오른쪽 입김 317ms 시점에 panRaw +0.83 인데
+      // panK 는 아직 -0 이었다(직전 왼쪽 -0.82 에서 수렴 중). 그래서 breathy 첫 프레임부터 잡고,
+      // 새 입김이면 직전 값에서 기어오지 않고 즉시 스냅한다.
+      // 말소리로는 갱신하지 않는다 — 관람객은 화면을 보며 말하지만 입김은 겨냥해서 분다.
       this.measurePan();
       if(PAN_OVERRIDE != null) this.panK = PAN_OVERRIDE;
-      else if(blowing && this.panRaw != null) this.panK += (this.panRaw - this.panK)*this.PAN_SMOOTH;
+      else if(breathy && this.panFresh){
+        if(!this._panHeld){ this.panK = this.panRaw; this._panHeld = true; }   // 새 입김 → 즉시 확정
+        else this.panK += (this.panRaw - this.panK)*this.PAN_SMOOTH;           // 같은 입김 안 → 부드럽게
+      }
+      // 입김이 끝나고 300ms 지나면 다음 입김은 다시 스냅부터 시작한다(windLock 과 같은 기준).
+      if(now - (this._blowOkT||0) > 300) this._panHeld = false;
       // ?diag=1 전용 — 네 조건을 각각 찍어 어디서 막히는지 드러낸다. 소리가 있을 때만, 150ms 간격.
       if(DIAG && this.rawRms > 0.004 && now - (this._diagT||0) > 150){
         this._diagT = now;
@@ -938,7 +952,7 @@ export default class SoriJit extends React.Component {
           dB:+(20*Math.log10(Math.max(this.rawRms,1e-7))).toFixed(1),
           warm:(this._voicedMs||0) < this.PITCH_REF_MS, windLock,
           // ↓ 바이노럴 진단 — ch 가 2 가 아니면 방향은 영영 0 이다(마이크 선택 문제).
-          ch:this.micCh, L:+this.rmsL.toFixed(4), R:+this.rmsR.toFixed(4), pan:(this.panRaw!=null?+this.panRaw.toFixed(2):null), panK:+this.panK.toFixed(2),
+          ch:this.micCh, L:+this.rmsL.toFixed(4), R:+this.rmsR.toFixed(4), pan:(this.panRaw!=null?+this.panRaw.toFixed(2):null), panK:+this.panK.toFixed(2), panFresh:this.panFresh, panHeld:this._panHeld,
         });
       }
       // 기존(터뜨리기)은 blowing 이 되는 순간 0.45 로 점프해 세기 차이가 뭉개진다.

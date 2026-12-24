@@ -90,6 +90,17 @@ function resolvePanInvert() {
 }
 const PAN_INVERT_OVERRIDE = resolvePanInvert();
 
+// ?gain=8 — 마이크 입력 게인. 기본 1(변화 없음). ASMR/바이노럴 마이크처럼 출력이 작은
+// 기기에서 쓴다. 맞추는 기준은 "보통 목소리의 rawRms 가 0.05 근처"다 — 학습 32명의 중앙값이
+// 0.051 이라, 거기에 맞추면 클라이언트 문턱과 서버 ref_rms 가 동시에 제자리를 찾는다.
+function resolveMicGain() {
+  const v = new URLSearchParams(location.search).get('gain');
+  if (v == null || v === '') return 1;
+  const n = parseFloat(v);
+  return (Number.isFinite(n) && n >= 0.1 && n <= 64) ? n : 1;
+}
+const MIC_GAIN = resolveMicGain();
+
 // ?wind=1 — 입김을 "터뜨리기" 대신 "밀어내기"로. 기본 꺼짐.
 // 바람 세기(windK)에 비례해 방울을 원점 반대 방향으로 가속한다. 약하면 살짝 밀렸다
 // 부유 코드의 속도 추종이 되돌리고, 세면 flying 이 서서 벽 반사를 무시하고 화면 밖으로
@@ -453,7 +464,24 @@ export default class SoriJit extends React.Component {
         console.warn('[mic] AudioContext sampleRate가 48000Hz 가 아님:', this.ac.sampleRate);
         this.setState({srWarn:`⚠ 마이크 실제 샘플레이트 ${this.ac.sampleRate}Hz (서버는 48000Hz 가정 — 인식 품질 저하 가능)`});
       } else this.setState({srWarn:''});
-      const src = this.ac.createMediaStreamSource(this.stream);
+      const srcRaw = this.ac.createMediaStreamSource(this.stream);
+      // ── 입력 게인 (?gain=) ──
+      // ASMR/바이노럴 마이크는 출력이 아주 작다 — 실측 입김 rawRms 0.0074 로, 보통 마이크의
+      // 0.19~0.99 보다 30~130배 작다. 그러면 말소리는 autoCorrelate 의 절대 문턱(rms<0.004)
+      // 아래로 내려가 피치가 아예 안 잡히고, voiced 가 영영 false 라 방울이 안 생긴다.
+      // 문턱을 하나씩 내리는 건 틀린 처방이다 — 문턱이 여섯 군데 흩어져 있고, 무엇보다
+      // **서버가 보는 rms 는 그렇게 못 고친다**(서버는 자기 ref_rms 0.051 기준으로 판단한다).
+      // 입력단에서 한 번 키우면 level·피치·숨소리·서버 rms 가 전부 같은 배율로 올라가
+      // 기존 상수의 의미가 그대로 유지된다. 반드시 분석기·스플리터·PCM 업스트림 **앞**에 둘 것.
+      // 잡음도 같이 커지므로 SNR 은 그대로다 — 작은 신호를 키우는 것뿐이고 클리핑과는 거리가 멀다.
+      let src = srcRaw;
+      if(MIC_GAIN !== 1){
+        this.micGain = this.ac.createGain();
+        this.micGain.gain.value = MIC_GAIN;
+        srcRaw.connect(this.micGain);
+        src = this.micGain;
+        console.log('[mic] 입력 게인', MIC_GAIN, '배 적용');
+      }
       this.micCh = (ts && ts.channelCount) || 1;
       if(this.micCh < 2) console.warn('[mic] 1채널로 열렸다 — 입김 방향 판정 불가(가운데 고정). 바이노럴 마이크가 선택돼 있는지 확인할 것:', ts);
       this.an = this.ac.createAnalyser(); this.an.fftSize = 4096; this.an.smoothingTimeConstant = .5;
@@ -966,7 +994,7 @@ export default class SoriJit extends React.Component {
           // warm 이 true 면 아직 워밍업이라 loudNorm 이 세기와 무관하게 1.0 으로 고정된다.
           size:+(this.smoothSize||0).toFixed(2), lvlRef:(this.lvlRef!=null?+this.lvlRef.toFixed(1):null),
           dB:+(20*Math.log10(Math.max(this.rawRms,1e-7))).toFixed(1),
-          warm:(this._voicedMs||0) < this.PITCH_REF_MS, windLock,
+          warm:(this._voicedMs||0) < this.PITCH_REF_MS, windLock, gain:MIC_GAIN,
           // ↓ 바이노럴 진단 — ch 가 2 가 아니면 방향은 영영 0 이다(마이크 선택 문제).
           ch:this.micCh, L:+this.rmsL.toFixed(4), R:+this.rmsR.toFixed(4), pan:(this.panRaw!=null?+this.panRaw.toFixed(2):null), panK:+this.panK.toFixed(2), panFresh:this.panFresh, panHeld:this._panHeld,
         });

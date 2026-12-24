@@ -69,15 +69,26 @@ function resolveThresh() {
 }
 const THRESH_OVERRIDE = resolveThresh();
 
+// ?pan=-1 ~ 1 — 입김 방향 수동 지정(-1 완전 왼쪽 / 0 가운데 / +1 완전 오른쪽).
+// 바이노럴 마이크가 없는 PC 에서 시각 효과만 먼저 맞춰보기 위한 것이다. 주면 마이크에서
+// 잰 방향을 무시하고 이 값으로 고정한다.
+function resolvePan() {
+  const v = new URLSearchParams(location.search).get('pan');
+  if (v == null || v === '') return null;
+  const n = parseFloat(v);
+  return Number.isFinite(n) ? Math.max(-1, Math.min(1, n)) : null;
+}
+const PAN_OVERRIDE = resolvePan();
+
 // ?wind=1 — 입김을 "터뜨리기" 대신 "밀어내기"로. 기본 꺼짐.
 // 바람 세기(windK)에 비례해 방울을 원점 반대 방향으로 가속한다. 약하면 살짝 밀렸다
 // 부유 코드의 속도 추종이 되돌리고, 세면 flying 이 서서 벽 반사를 무시하고 화면 밖으로
 // 나간 뒤 제거된다. 터뜨리기가 하던 "화면 비우기" 역할을 날아가며 대신한다.
 const WIND_BLOW = new URLSearchParams(location.search).get('wind') === '1';
 
-// 바람이 불어오는 원점 — 화면 폭·높이에 대한 비율. 방울은 이 점의 반대쪽으로 밀린다.
-// 단일 마이크라 방향 정보가 없어 화면 중앙 고정이다. 바이노럴 마이크로 입력 위치를
-// 받게 되면 이 값만 좌/우로 옮기면 된다.
+// 바람이 불어오는 원점의 **기준점** — 화면 폭·높이에 대한 비율. 방울은 이 점의 반대쪽으로 밀린다.
+// 실제 x 는 여기에 바이노럴 좌우차(panK)를 더해서 쓴다: WIND_ORIGIN.x + panK*PAN_SPAN.
+// 스테레오가 안 잡히거나 조용하면 panK 가 0 이라 이 값 그대로 — 즉 화면 중앙 고정이다.
 const WIND_ORIGIN = { x: 0.5, y: 0.5 };
 const RECOG_STALE_MS = 300;
 
@@ -412,8 +423,12 @@ export default class SoriJit extends React.Component {
     // (새로고침으로도 리셋되지만, 리로드 없이 마이크를 다시 켜는 경로가 생기더라도 안전하게.)
     this.pitchAvg = undefined; this.lvlRef = undefined; this._voicedMs = 0; this.lastPitchT = 0;
     this._refF0 = []; this._refLvl = [];   // 워밍업 표본도 같이 비운다 — 안 비우면 앞사람 기준이 섞인다
+    this.panK = 0; this.panRaw = null; this.rmsL = 0; this.rmsR = 0; this.micCh = 1;   // 입김 방향도 관람객마다 리셋
     try{
-      this.stream = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false,channelCount:1}});
+      // 바이노럴 마이크의 좌우 음량차로 입김 방향을 잰다 — 그러려면 두 채널을 다 받아야 한다.
+      // exact 가 아니라 ideal 을 쓴다: exact 2 는 모노 기기에서 OverconstrainedError 로 마이크
+      // 자체가 안 열린다. ideal 이면 2채널을 주면 받고, 못 주면 1채널로 열려 지금과 같이 동작한다.
+      this.stream = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false,channelCount:{ideal:2}}});
       // RE:MARK 수집기(recorder.ts)와 동일한 검증 — 요청만으로는 부족하고 실제로 꺼졌는지 getSettings() 로 확인한다.
       const track = this.stream.getAudioTracks()[0];
       const ts = track ? track.getSettings() : {};
@@ -429,9 +444,30 @@ export default class SoriJit extends React.Component {
         this.setState({srWarn:`⚠ 마이크 실제 샘플레이트 ${this.ac.sampleRate}Hz (서버는 48000Hz 가정 — 인식 품질 저하 가능)`});
       } else this.setState({srWarn:''});
       const src = this.ac.createMediaStreamSource(this.stream);
+      this.micCh = (ts && ts.channelCount) || 1;
+      if(this.micCh < 2) console.warn('[mic] 1채널로 열렸다 — 입김 방향 판정 불가(가운데 고정). 바이노럴 마이크가 선택돼 있는지 확인할 것:', ts);
       this.an = this.ac.createAnalyser(); this.an.fftSize = 4096; this.an.smoothingTimeConstant = .5;
+      // ⚠️ 분석기는 반드시 1채널로 고정한다. 피치·숨소리(breathiness)·포먼트가 전부 이걸 읽으므로
+      // 스테레오가 들어오면 다운믹스 규칙이 브라우저 재량이 되어 조용히 특성이 바뀐다.
+      // explicit + speakers = 2채널이면 (L+R)/2, 서버로 보내는 신호와 동일한 정의다.
+      this.an.channelCount = 1; this.an.channelCountMode = 'explicit'; this.an.channelInterpretation = 'speakers';
       src.connect(this.an);
       this.tbuf = new Float32Array(this.an.fftSize);
+      // ── 좌/우 따로 재는 경로 (방향 전용, 인식과 무관) ──
+      // 스플리터로 두 채널을 갈라 각각 분석기에 물린다. fftSize 1024 = 48kHz 에서 21ms 로
+      // 애니메이션 프레임(~17ms)과 비슷해 프레임마다 새 표본이 된다.
+      if(this.micCh >= 2){
+        try{
+          this.splitter = this.ac.createChannelSplitter(2);
+          src.connect(this.splitter);
+          this.anL = this.ac.createAnalyser(); this.anL.fftSize = 1024;
+          this.anR = this.ac.createAnalyser(); this.anR.fftSize = 1024;
+          this.splitter.connect(this.anL, 0);
+          this.splitter.connect(this.anR, 1);
+          this.tbufL = new Float32Array(this.anL.fftSize);
+          this.tbufR = new Float32Array(this.anR.fftSize);
+        }catch(e){ console.warn('[mic] 좌우 분기 실패 — 방향은 가운데 고정으로 둔다:', e); this.anL = this.anR = null; }
+      } else { this.anL = this.anR = null; }
       this.fbuf = new Float32Array(this.an.frequencyBinCount);
       // ── 서버로 원본 PCM 업스트림 (AudioWorklet) ── 서버가 원격 호스팅되어 더 이상 로컬 마이크를
       // 직접 읽지 못하므로, 브라우저가 떠 온 샘플을 WS 바이너리 프레임으로 그대로 올려 보낸다.
@@ -660,6 +696,33 @@ export default class SoriJit extends React.Component {
     return Math.max(0, Math.min(1, (L - ref + 10) / 34));
   }
 
+  // ── 바이노럴 입김 방향 ──
+  // 방향 단서는 ILD(좌우 음량차)를 쓴다. 입김은 광대역이고 고역이 많아 두 캡슐 간 음량차가
+  // 크고 깨끗하게 나온다. ITD(시간차)는 17cm 간격이면 48kHz 에서 24샘플이라 상호상관이
+  // 필요한데, 1차로는 비용만 늘고 얻을 게 없다.
+  PAN_SPAN = 0.5;       // panK 1.0 일 때 바람 원점이 화면 가장자리(0.0/1.0)까지 간다
+  PAN_SMOOTH = 0.15;    // 입김 중 방향 추종 속도. 크면 빠르고 흔들린다
+  PAN_MIN_SUM = 0.006;  // 좌우 합이 이보다 작으면 좌우비는 잡음비라 믿지 않는다
+  panK = 0;             // 걸어둔 방향 -1(왼쪽) ~ +1(오른쪽)
+  panRaw = null;        // 이번 프레임에 잰 방향 (조용하면 null 유지)
+  rmsL = 0; rmsR = 0; micCh = 1;
+
+  // 좌우 rms 를 재서 panRaw 를 갱신한다. 조용하면 갱신하지 않고 직전 값을 유지한다 —
+  // 입김이 잦아들 때 원점이 가운데로 끌려가면 날아가던 방울의 방향이 꺾인다.
+  measurePan(){
+    if(!this.anL || !this.anR) return;
+    this.anL.getFloatTimeDomainData(this.tbufL);
+    this.anR.getFloatTimeDomainData(this.tbufR);
+    const n = this.tbufL.length;
+    let sl = 0, sr = 0;
+    for(let i=0;i<n;i++){ const a = this.tbufL[i], b = this.tbufR[i]; sl += a*a; sr += b*b; }
+    this.rmsL = Math.sqrt(sl/n);
+    this.rmsR = Math.sqrt(sr/n);
+    const sum = this.rmsL + this.rmsR;
+    if(sum < this.PAN_MIN_SUM) return;
+    this.panRaw = (this.rmsR - this.rmsL) / sum;
+  }
+
   // rms → 정규화 세기 (0~1 일상, 1~2 헤드룸)
   // 피치처럼 세기도 화자 고유 기준(lvlRef)에 상대적으로 잰다 — 절대 dB 고정 앵커였을 때는
   // 목소리가 큰 사람이 평소 톤으로만 말해도 항상 헤드룸(거의 최대 크기)에 들어가 버렸다.
@@ -847,6 +910,11 @@ export default class SoriJit extends React.Component {
       // 입김이 인정되는 순간 만들던 방울은 즉시 확정해 띄운다 — 그래야 그 방울이 바람을 받아
       // 날아간다. 안 그러면 endHold 동안 '형성 중' 상태로 제자리에 남아 바람을 안 받는다.
       if(blowing && this.cur) this.finishBubble(now, W, H);
+      // 입김 방향 — 입김이 인정되는 동안에만 따라가고, 끝나면 그 방향을 걸어둔다.
+      // 말소리로 방향을 갱신하지 않는 이유: 관람객은 화면을 보며 말하지만 입김은 겨냥해서 분다.
+      this.measurePan();
+      if(PAN_OVERRIDE != null) this.panK = PAN_OVERRIDE;
+      else if(blowing && this.panRaw != null) this.panK += (this.panRaw - this.panK)*this.PAN_SMOOTH;
       // ?diag=1 전용 — 네 조건을 각각 찍어 어디서 막히는지 드러낸다. 소리가 있을 때만, 150ms 간격.
       if(DIAG && this.rawRms > 0.004 && now - (this._diagT||0) > 150){
         this._diagT = now;
@@ -869,6 +937,8 @@ export default class SoriJit extends React.Component {
           size:+(this.smoothSize||0).toFixed(2), lvlRef:(this.lvlRef!=null?+this.lvlRef.toFixed(1):null),
           dB:+(20*Math.log10(Math.max(this.rawRms,1e-7))).toFixed(1),
           warm:(this._voicedMs||0) < this.PITCH_REF_MS, windLock,
+          // ↓ 바이노럴 진단 — ch 가 2 가 아니면 방향은 영영 0 이다(마이크 선택 문제).
+          ch:this.micCh, L:+this.rmsL.toFixed(4), R:+this.rmsR.toFixed(4), pan:(this.panRaw!=null?+this.panRaw.toFixed(2):null), panK:+this.panK.toFixed(2),
         });
       }
       // 기존(터뜨리기)은 blowing 이 되는 순간 0.45 로 점프해 세기 차이가 뭉개진다.
@@ -1549,7 +1619,8 @@ bgRGB(t, P){
         // 누적식은 약하게 불어도 1초면 평소 표류의 몇 배가 되어 세기 차이가 안 보였다.
         // 이제 세기가 곧 도달 속도라, 약하면 느리게 밀리고 세면 빠르게 빠져나간다.
         if(!b.dead && wind > 0.02){
-          const ox = W*WIND_ORIGIN.x, oy = H*WIND_ORIGIN.y;
+          // panK 가 0 이면 WIND_ORIGIN 그대로(화면 중앙) — 스테레오가 없을 때의 기존 동작이다.
+          const ox = W*Math.max(0, Math.min(1, WIND_ORIGIN.x + this.panK*this.PAN_SPAN)), oy = H*WIND_ORIGIN.y;
           const dx = b.x - ox, dy = b.y - oy, dl = Math.hypot(dx, dy) || 1;
           const v = wind*this.WIND_VMAX;
           const k = Math.min(1, this.WIND_PUSH*dt/16);

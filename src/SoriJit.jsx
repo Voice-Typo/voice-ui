@@ -147,7 +147,11 @@ export default class SoriJit extends React.Component {
     // (실측 사고: gain 8 + thresh 0.02 → 암소음 level 0.049 > 문턱 0.036 → 발성 전면 불가).
     // 그래서 기본값만 게인에 비례시킨다. ?thresh= 로 준 값은 명시적 지정이므로 그대로 쓴다.
     // 제일 정확한 건 현장에서 "주변 소음 자동 측정"(calibrateNoise)을 한 번 돌리는 것이다.
-    menuOpen:false, sens:1.2, thresh:(THRESH_OVERRIDE != null ? THRESH_OVERRIDE : 0.05*MIC_GAIN), basePitch:190, calibrating:false,
+    // 비례 계수가 0.05 가 아니라 0.02 인 이유는 실측이다. 게인 8 에서 암소음 level 0.05 /
+    // 말소리 약 0.5 / 입김 약 0.64 로 10:1 이 갈리는데, 0.05*8 = 0.4 는 말소리(0.5)에
+    // 너무 붙어 발성이 거의 안 잡혔다. 0.02*8 = 0.16 이 암소음과 말소리 사이 한가운데다.
+    // 게인이 1 이면 종전 기본값 0.05 가 그대로 유지된다(max 때문에).
+    menuOpen:false, sens:1.2, thresh:(THRESH_OVERRIDE != null ? THRESH_OVERRIDE : Math.max(0.05, 0.02*MIC_GAIN)), basePitch:190, calibrating:false,
     endHold:320, sizeMul:1, vowelTol:0.6, meters:true, graph:true, useRecogWS:true, recogStatus:'off', freeze:false,
     bgMode:'off', bgDepth:0, bgShift:0.45, render3d:true, gl3dStatus:'loading',   // bgShift: 배경과 발화색의 파장 간격   // bgDepth: 배경 진하기 (0 아주 연하게 … 1 원색)
     srWarn:'', recogRefF0:null };   // srWarn: AudioContext 샘플레이트가 48000 이 아닐 때의 경고 / recogRefF0: 서버 캘리브레이션이 돌려준 기준 피치

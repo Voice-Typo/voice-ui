@@ -1180,7 +1180,11 @@ export default class SoriJit extends React.Component {
       this.windK += (windT - this.windK)*Math.min(1, dt/(windT > this.windK ? 60 : 220));
       // ⚠️ 임시 튜닝용 진단 로그 — windK 가 0.3 을 상향 돌파하는 순간만 찍는다. 전시 끝나면 지울 것.
       if(_prevWindK < 0.3 && this.windK >= 0.3){
-        console.log('[breath]', { breathK:+this.breathK.toFixed(3), level:+level.toFixed(3) });
+        // level 은 min(1, …) 이라 천장에 붙으면 세기 비교가 안 된다. 바람 구간을 정하는 건
+        // windStrength(wstr) 이므로 그걸 같이 찍는다 — gust 를 넘겨야 "확" 이 발동한다.
+        console.log('[breath]', { breathK:+this.breathK.toFixed(3), level:+level.toFixed(3),
+          wstr:+this.windStrength().toFixed(2), gustAt:this.WIND_GUST, flyAt:this.WIND_FLY,
+          rawRms:+this.rawRms.toFixed(4), lvlRef:(this.lvlRef!=null?+this.lvlRef.toFixed(1):null) });
       }
       this.smoothLvl += (level - this.smoothLvl)*0.25;
       // 크기 전용 세기 — dB 로그 매핑(클리핑 없음). 미터·배경이 쓰는 smoothLvl 과 분리한다.

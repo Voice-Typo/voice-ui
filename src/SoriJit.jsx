@@ -871,6 +871,7 @@ export default class SoriJit extends React.Component {
   WIND_PUSH = 0.30;     // 돌풍일 때 수렴 속도 (즉각적)
   WIND_FLY  = 0.55;     // 이보다 세면 벽 반사를 무시하고 화면 밖으로 날아간다.
                         // WIND_GUST 보다 위에 둔다 — 중간 세기는 밀리기만 하고 나가지 않는다
+  BLOW_TONAL_GAP = 200;  // 직전 음정이 이만큼 없었어야 입김으로 본다. 말하다 불면 이것 + BLOW_HOLD_MS 만큼 지나야 반응한다
   BLOW_HOLD_MS = 250;   // 이만큼 이어져야 입김(바람)으로 인정 (180→250, 전시장 잡음 대비 보수화)
   BLOW_GAIN = 1.8;       // 발성 문턱(thresh)의 몇 배 이상이어야 하나 (1.3→1.8, 발성 문턱보다 확실히
                          // 커야 하지 근소하게 넘는 정도면 안 됨 — 관람객 말소리·현장 소음 오작동 방지)
@@ -973,6 +974,9 @@ export default class SoriJit extends React.Component {
       // 부분대역 평탄도가 높으면(배음 봉우리 없는 잡음) 피치를 지우고 발성 여유(lastF0T)도 끊는다.
       // WS f0 덮어쓰기 뒤에 둬야 서버 쪽 가짜 f0 도 함께 막힌다.
       this.breathK += (this.breathiness() - this.breathK)*0.5;
+      // 숨소리 차단이 pitch 와 lastF0T 를 지우기 **전에** "방금 음정이 있었다"를 따로 남긴다.
+      // 입김 판정(breathy)이 이걸 본다 — 아래 설명 참조.
+      if(pitch > 0) this._tonalT = now;
       if(this.rawRms > 0.004*MIC_GAIN && this.breathK > _breathFlat){ pitch = -1; this.lastF0T = -1e9; }
       // 휘파람 거부: 모델은 7모음+무음뿐이라 순음에도 확신 있는 모음을 낸다. breathiness()(평탄도)는
       // 순음이 모음보다 더 또렷한 배음이라 반대 방향으로 나와 못 잡고, 피치도 못 잡는다(관측 427Hz는
@@ -1011,7 +1015,15 @@ export default class SoriJit extends React.Component {
       // 끊겨 발성이 바람으로 잡혔다. 실측: 진짜 입김 breathK 0.522~0.608 / 오작동 0.002~0.005
       // — 100배 차이라 BREATH_FLAT(0.25) 으로 양쪽 다 넉넉히 갈린다.
       // ⚠️ 이 블록은 반드시 voiced 판정보다 **위에** 있어야 한다 — 아래 windLock 이 voiced 를 막는다.
-      const breathy = !this.demo && !this.state.calibrating && pitch <= 0 && level > this.state.thresh*this.BLOW_GAIN && this.breathK > _breathFlat;
+      // ⚠️ "직전에 음정이 없었을 것"이 반드시 들어가야 한다. 모음 꼬리는 숨이 섞여 평탄도가
+      // 올라가는데 세기는 아직 크다 — 그러면 말하는 중에 입김으로 잡힌다. "아아아" 끊어 말하면
+      // 음절 사이마다 걸려서 windLock 이 안 풀리고 발성이 통째로 막혔다(실측: 세기 94%,
+      // 피치 216Hz 인데 모음 '—'). 250ms 넘게 이어지면 blowing 까지 서서 말하는 동안 바람이
+      // 불고, 정작 진짜 입김은 이미 켜진 바람에 묻혀 "확"이 안 산다.
+      // 이건 박수 감지 때 겪은 것과 같은 구조다 — 입김은 조용함에서 솟아오르고, 모음 꼬리는
+      // 이미 크던 소리가 잦아드는 것이다. 그 둘을 가르는 건 "방금 음정이 있었나"뿐이다.
+      const tonalGap = now - (this._tonalT || -1e9) > this.BLOW_TONAL_GAP;
+      const breathy = !this.demo && !this.state.calibrating && pitch <= 0 && tonalGap && level > this.state.thresh*this.BLOW_GAIN && this.breathK > _breathFlat;
       // 입김은 세기가 자연히 출렁여서, 한 프레임만 조건을 벗어나도 250ms 누적이 0 으로
       // 초기화되면 사실상 성립하지 않는다(실측: level 0.07~0.29 가 문턱 0.09 를 들락거림).
       // 120ms 유예를 둬 짧은 출렁임은 넘기고, 진짜로 멈췄을 때만 리셋한다.
@@ -1083,6 +1095,7 @@ export default class SoriJit extends React.Component {
           ok_pitch: pitch <= 0,
           ok_level: level > this.state.thresh*this.BLOW_GAIN,
           ok_breathK: this.breathK > _breathFlat,
+          ok_tonalGap: tonalGap, wstr:+this.windStrength().toFixed(2), gustAt:this.WIND_GUST,
           heldMs: this._blowT0 ? Math.round(now - this._blowT0) : 0,
           blowing,
           windK:+this.windK.toFixed(2),

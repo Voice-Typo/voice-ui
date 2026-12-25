@@ -1050,6 +1050,10 @@ export default class SoriJit extends React.Component {
           dB:+(20*Math.log10(Math.max(this.rawRms,1e-7))).toFixed(1),
           warm:(this._voicedMs||0) < this.PITCH_REF_MS, windLock, gain:MIC_GAIN,
           mono:MONO_SRC, chPick:(this._chPick||'-'),
+          // ↓ 막대가 안 따라올 때 어디서 막혔는지 가르는 세 개.
+          //   voiced=false 면 panVoice 가 갱신될 기회가 없고(1단계 막힘),
+          //   forming 이 계속 true 면 wandPan 이 풀릴 틈이 없다(2단계 막힘).
+          voiced, forming:!!this.cur,
           panVoice:+this.panVoice.toFixed(2), wandPan:+this.wandPan.toFixed(2),
           // ↓ 바이노럴 진단 — ch 가 2 가 아니면 방향은 영영 0 이다(마이크 선택 문제).
           ch:this.micCh, L:+this.rmsL.toFixed(4), R:+this.rmsR.toFixed(4), pan:(this.panRaw!=null?+this.panRaw.toFixed(2):null), panK:+this.panK.toFixed(2), panFresh:this.panFresh, panHeld:this._panHeld,

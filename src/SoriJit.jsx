@@ -849,9 +849,19 @@ export default class SoriJit extends React.Component {
   }
 
   // 전시장(갤러리) 기준 — 마이크 바로 치지 않는 한 발화 문턱보다 또렷이 커야 바람으로 인정한다.
-  WIND_VMAX = 34;       // 바람 최대 속도 px/프레임 (?wind=1 전용). 세기 1.0 일 때 도달한다
-  WIND_PUSH = 0.30;     // 목표 속도로 수렴하는 속도. 크면 반응이 빠르고 뻣뻣하다
-  WIND_FLY  = 0.30;     // 세기가 이보다 크면 벽 반사를 무시하고 화면 밖으로 날아간다
+  // ── 바람은 두 구간이다 (?wind=1 전용) ──
+  // 세기와 속도를 선형으로 두면 약한 입김도 0.14*34 = 4.8 px/프레임(초당 290px)이라
+  // "살짝 밀린다"가 아니라 "휙 가고 끝"이 된다. 수렴 속도까지 전 구간 같으면 약한 바람도
+  // 3~5프레임에 목표 속도에 닿아 더 그렇다. 그래서 문턱(WIND_GUST) 아래는 느리게 수렴하는
+  // 낮은 속도(살랑임), 위는 빠르게 수렴하는 높은 속도(돌풍)로 갈랐다.
+  // 실측 세기: 약 0.14 / 중 0.40 / 강 0.72 / 최대 1.00
+  WIND_GUST  = 0.45;    // 이 세기를 넘으면 돌풍 구간. "확" 하는 순간이 여기다
+  WIND_DRIFT = 3;       // 문턱 아래 최대 속도 px/프레임. 작아야 밀리는 느낌이 난다
+  WIND_VMAX  = 34;      // 돌풍 최대 속도 px/프레임 (세기 1.0)
+  WIND_PUSH_SOFT = 0.04; // 살랑일 때 목표 속도로 수렴하는 속도 (τ≈400ms, 둥실둥실)
+  WIND_PUSH = 0.30;     // 돌풍일 때 수렴 속도 (즉각적)
+  WIND_FLY  = 0.55;     // 이보다 세면 벽 반사를 무시하고 화면 밖으로 날아간다.
+                        // WIND_GUST 보다 위에 둔다 — 중간 세기는 밀리기만 하고 나가지 않는다
   BLOW_HOLD_MS = 250;   // 이만큼 이어져야 입김(바람)으로 인정 (180→250, 전시장 잡음 대비 보수화)
   BLOW_GAIN = 1.8;       // 발성 문턱(thresh)의 몇 배 이상이어야 하나 (1.3→1.8, 발성 문턱보다 확실히
                          // 커야 하지 근소하게 넘는 정도면 안 됨 — 관람객 말소리·현장 소음 오작동 방지)
@@ -1769,8 +1779,14 @@ bgRGB(t, P){
           // 방울마다 속도를 조금씩 달리 준다. 전부 같은 속도로 나가면 한 덩어리가 통째로
           // 평행 이동하는 걸로 보여 "확 퍼진다"가 안 된다. 흩어져야 퍼지는 걸로 읽힌다.
           if(b.windVar == null) b.windVar = 0.7 + Math.random()*0.6;
-          const v = wind*this.WIND_VMAX*b.windVar;
-          const k = Math.min(1, this.WIND_PUSH*dt/16);
+          // 문턱 아래는 살랑임(soft), 위는 돌풍(gust). gust 를 제곱해 문턱을 넘는 순간이
+          // 완만하지 않고 "확" 하고 서게 만든다.
+          const soft = Math.min(wind, this.WIND_GUST)/this.WIND_GUST;
+          const gust = Math.max(0, (wind - this.WIND_GUST)/(1 - this.WIND_GUST));
+          const v = (this.WIND_DRIFT*soft + (this.WIND_VMAX - this.WIND_DRIFT)*gust*gust)*b.windVar;
+          // 수렴 속도도 같이 간다 — 살랑일 땐 느리게 붙어 둥실거리고, 돌풍이면 즉각 선다.
+          const push = this.WIND_PUSH_SOFT + (this.WIND_PUSH - this.WIND_PUSH_SOFT)*gust;
+          const k = Math.min(1, push*dt/16);
           b.vx += ((dx/dl)*v - b.vx)*k;
           b.vy += ((dy/dl)*v - b.vy - v*0.25)*k;   // 아래로 처지지 않게 살짝 들어 올린다
           if(wind > this.WIND_FLY) b.flying = true;

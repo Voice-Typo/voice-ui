@@ -883,6 +883,7 @@ export default class SoriJit extends React.Component {
   WIND_VMAX  = 34;      // 돌풍 최대 속도 px/프레임 (세기 1.0)
   WIND_PUSH_SOFT = 0.04; // 살랑일 때 목표 속도로 수렴하는 속도 (τ≈400ms, 둥실둥실)
   WIND_PUSH = 0.30;     // 돌풍일 때 수렴 속도 (즉각적)
+  WIND_LIFT = 0.35;     // 날릴 때 위로 들어올리는 정도(속도 대비). 0 이면 순수 방사형
   WIND_FLY  = 0.55;     // 이보다 세면 벽 반사를 무시하고 화면 밖으로 날아간다.
                         // WIND_GUST 보다 위에 둔다 — 중간 세기는 밀리기만 하고 나가지 않는다
   BLOW_TONAL_GAP = 200;  // 직전 음정이 이만큼 없었어야 입김으로 본다. 말하다 불면 이것 + BLOW_HOLD_MS 만큼 지나야 반응한다
@@ -1844,7 +1845,12 @@ bgRGB(t, P){
           const push = this.WIND_PUSH_SOFT + (this.WIND_PUSH - this.WIND_PUSH_SOFT)*gust;
           const k = Math.min(1, push*dt/16);
           b.vx += ((dx/dl)*v - b.vx)*k;
-          b.vy += ((dy/dl)*v - b.vy - v*0.25)*k;   // 아래로 처지지 않게 살짝 들어 올린다
+          // 세로는 **아래로 가지 않는다** — 대각선이나 위로만. 비눗방울이 바람에 휘날리는
+          // 모습은 떠오르는 것이지 거꾸로 처박히는 게 아니다. 원점보다 아래에 있는 방울은
+          // 방사 방향이 아래를 향하는데(dy>0), 그걸 0 으로 잘라내고 들어올림만 남긴다.
+          // 옆에 있는 방울(dy≈0)은 가로로 밀리면서 살짝 떠올라 대각선이 된다.
+          const vyT = Math.min(0, (dy/dl)*v) - v*this.WIND_LIFT;
+          b.vy += (vyT - b.vy)*k;
           if(wind > this.WIND_FLY) b.flying = true;
         }
       } else if(!b.dead && wind > 0.3 && !b.blown){

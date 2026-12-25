@@ -1015,6 +1015,14 @@ export default class SoriJit extends React.Component {
       // 입김이 끝나고 300ms 지나면 다음 입김은 다시 스냅부터 시작한다(windLock 과 같은 기준).
       if(now - (this._blowOkT||0) > 300) this._panHeld = false;
       this.pickChannel(voiced);   // ?mono=loud 일 때만 동작. 발성 중에는 바꾸지 않는다
+      // ── 막대(방울 생성 위치)가 소리 나는 쪽을 따라간다 ──
+      // 바람 방향(panK)과 따로 둔다. panK 는 입김 때만 잡히고 날아가는 동안 걸려 있어야 하지만,
+      // 막대는 '사람이 어디 있나'라서 말소리로도 갱신돼야 한다.
+      if(this.panFresh) this.panVoice += (this.panRaw*this.PAN_INVERT - this.panVoice)*0.08;
+      // ⚠️ 방울을 만드는 중에는 막대를 옮기지 않는다. centeredWandAnchor 는 매 프레임
+      // 다시 계산되고 만들던 방울이 거기 걸려 있어서, 옮기면 방울이 화면을 가로질러 미끄러진다.
+      // 방울이 확정된 뒤 빈 시간(endHold 320ms 이상)에 미끄러져 가므로 다음 방울부터 제자리다.
+      if(!this.cur) this.wandPan += (this.panVoice - this.wandPan)*Math.min(1, dt/100);
       // ?diag=1 전용 — 네 조건을 각각 찍어 어디서 막히는지 드러낸다. 소리가 있을 때만, 150ms 간격.
       if(DIAG && this.rawRms > 0.004 && now - (this._diagT||0) > 150){
         this._diagT = now;
@@ -1038,6 +1046,7 @@ export default class SoriJit extends React.Component {
           dB:+(20*Math.log10(Math.max(this.rawRms,1e-7))).toFixed(1),
           warm:(this._voicedMs||0) < this.PITCH_REF_MS, windLock, gain:MIC_GAIN,
           mono:MONO_SRC, chPick:(this._chPick||'-'),
+          panVoice:+this.panVoice.toFixed(2), wandPan:+this.wandPan.toFixed(2),
           // ↓ 바이노럴 진단 — ch 가 2 가 아니면 방향은 영영 0 이다(마이크 선택 문제).
           ch:this.micCh, L:+this.rmsL.toFixed(4), R:+this.rmsR.toFixed(4), pan:(this.panRaw!=null?+this.panRaw.toFixed(2):null), panK:+this.panK.toFixed(2), panFresh:this.panFresh, panHeld:this._panHeld,
         });
@@ -2710,7 +2719,20 @@ bgRGB(t, P){
   //   여기 좌표는 '원본 좌표'다 — 0.80 이 화면에서는 왼쪽 약 20% 지점이 되고,
   //   거기서 wandCenterOffset 만큼 더 왼쪽으로 간다. 화면 왼쪽 = 원본 값을 키운다.
   WAND_SIDE = 0.80;
-  wandBaseX(W){ return W*this.WAND_SIDE; }
+  // ── 막대가 소리 나는 쪽을 따라간다 (바이노럴 전용) ──
+  // 스테레오가 없으면 이 아래는 전혀 동작하지 않고 WAND_SIDE 고정 — 기존 전시 동작 그대로다.
+  // 스테레오가 있으면 기준이 화면 중앙(0.5)으로 바뀌고 wandPan 만큼 좌우로 간다.
+  // ⚠️ 부호: 장면이 좌우 반전돼 그려지므로(drawScene 의 translate(W,0);scale(-1,1))
+  //   화면 오른쪽(wandPan +1)은 원본 좌표에서 **빼야** 한다.
+  WAND_PAN_SPAN = 0.32;  // 화면 폭의 ±32% — 중앙 기준 18%~82% 사이를 움직인다
+  panVoice = 0;          // 소리 나는 쪽(화면 기준). 말소리·입김 가리지 않고 따라간다
+  wandPan = 0;           // 막대가 실제로 가 있는 쪽. 방울을 만드는 중에는 멈춘다
+  wandBaseX(W){
+    if(this.micCh < 2) return W*this.WAND_SIDE;
+    // 하한 0.20 은 여유다. 방울은 막대보다 원본 -x 쪽(화면 오른쪽)에 soapPort 만큼 더 나가는데
+    // 그 폭이 큰 방울에서 200px 가까이 되므로, 0.20W 미만으로 내리면 화면 오른쪽으로 빠진다.
+    return W*Math.max(0.20, Math.min(0.85, 0.5 - this.wandPan*this.WAND_PAN_SPAN));
+  }
   centeredWandAnchor(W,now){
     if(this.cur){
       const age=Math.max(0,now-this.cur.t0);

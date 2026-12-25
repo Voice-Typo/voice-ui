@@ -152,6 +152,7 @@ export default class SoriJit extends React.Component {
     // 너무 붙어 발성이 거의 안 잡혔다. 0.02*8 = 0.16 이 암소음과 말소리 사이 한가운데다.
     // 게인이 1 이면 종전 기본값 0.05 가 그대로 유지된다(max 때문에).
     menuOpen:false, sens:1.2, thresh:(THRESH_OVERRIDE != null ? THRESH_OVERRIDE : Math.max(0.05, 0.02*MIC_GAIN)), basePitch:190, calibrating:false,
+    dualWand:null,   // 막대 자리: null = 스테레오 여부로 자동 판단 / true = 양방향 / false = 단방향
     endHold:320, sizeMul:1, vowelTol:0.6, meters:true, graph:true, useRecogWS:true, recogStatus:'off', freeze:false,
     bgMode:'off', bgDepth:0, bgShift:0.45, render3d:true, gl3dStatus:'loading',   // bgShift: 배경과 발화색의 파장 간격   // bgDepth: 배경 진하기 (0 아주 연하게 … 1 원색)
     srWarn:'', recogRefF0:null };   // srWarn: AudioContext 샘플레이트가 48000 이 아닐 때의 경고 / recogRefF0: 서버 캘리브레이션이 돌려준 기준 피치
@@ -1032,11 +1033,15 @@ export default class SoriJit extends React.Component {
       // 막대는 **말소리만** 따라간다. 입김으로는 갱신하지 않는다 — 입김 방향은 바람(panK)이
       // 따로 쓰고, 막대까지 같이 움직이면 부는 동안 생성 지점이 미끄러져 거슬린다.
       if(voiced && this.panFresh) this.panVoice += (this.panRaw*this.PAN_INVERT - this.panVoice)*0.08;
-      // 막대는 조용한 사이에만 옮겨간다 — 방울을 만드는 중(this.cur)에도, 입김 중·직후
-      // (windLock)에도 그대로 둔다. 만들던 방울이 고리에 걸려 있어서 이때 옮기면 방울이
-      // 화면을 가로질러 미끄러지는데, 작가 판단으로 그 쪽이 별로다.
-      // 대가는 한 방울의 지연이다: 자리를 옮기면 그 발성은 제자리에 남고 다음 방울부터 간다.
-      if(!this.cur && !windLock) this.wandPan += (this.panVoice - this.wandPan)*Math.min(1, dt/100);
+      // 막대 쪽 결정 — 조용한 사이에만 바꾼다. 방울을 만드는 중(this.cur)에도, 입김 중·직후
+      // (windLock)에도 그대로 둔다. 만들던 방울이 고리에 걸려 있어서 이때 바꾸면 방울이
+      // 반대쪽으로 순간이동한다. 대가는 한 방울의 지연이다 — 자리를 옮기면 그 발성은 있던
+      // 쪽에서 끝나고 다음 방울부터 새 쪽에 생긴다.
+      // 가운데 근처(±0.2)에서는 직전 쪽을 유지해 좌우로 깜빡이지 않게 한다.
+      if(this.dualWandOn() && !this.cur && !windLock){
+        if(this.panVoice > 0.2) this.wandMir = 1;
+        else if(this.panVoice < -0.2) this.wandMir = -1;
+      } else if(!this.dualWandOn()) this.wandMir = 1;   // 단방향은 언제나 기존 왼쪽 자리
       // ?diag=1 전용 — 네 조건을 각각 찍어 어디서 막히는지 드러낸다. 소리가 있을 때만, 150ms 간격.
       if(DIAG && this.rawRms > 0.004*MIC_GAIN && now - (this._diagT||0) > 150){
         this._diagT = now;
@@ -1062,9 +1067,9 @@ export default class SoriJit extends React.Component {
           mono:MONO_SRC, chPick:(this._chPick||'-'),
           // ↓ 막대가 안 따라올 때 어디서 막혔는지 가르는 세 개.
           //   voiced=false 면 panVoice 가 갱신될 기회가 없고(1단계 막힘),
-          //   forming 이 계속 true 면 wandPan 이 풀릴 틈이 없다(2단계 막힘).
+          //   forming 이 계속 true 면 wandMir 가 바뀔 틈이 없다(2단계 막힘).
           voiced, forming:!!this.cur,
-          panVoice:+this.panVoice.toFixed(2), wandPan:+this.wandPan.toFixed(2),
+          panVoice:+this.panVoice.toFixed(2), wandMir:this.wandMir, dual:this.dualWandOn(),
           // ↓ 바이노럴 진단 — ch 가 2 가 아니면 방향은 영영 0 이다(마이크 선택 문제).
           ch:this.micCh, L:+this.rmsL.toFixed(4), R:+this.rmsR.toFixed(4), pan:(this.panRaw!=null?+this.panRaw.toFixed(2):null), panK:+this.panK.toFixed(2), panFresh:this.panFresh, panHeld:this._panHeld,
         });
@@ -1553,7 +1558,12 @@ bgRGB(t, P){
     // 떠오르기 시작하는 자리 = 고리에 걸려 있던 바로 그 자리 (순간이동 금지)
     const age=now-c.t0,t=age/470,p=1-Math.exp(-t)*(1+t);
     this.wandCenterOffset=this.soapPort(b).x+8+76*p;
-    const pose=this.soapPose(b,Math.min(W-40, this.wandBaseX(W)+this.wandCenterOffset),gy+(H-gy)*.30,age);
+    // 앵커는 centeredWandAnchor 와 같은 규칙으로 — 거울 부호가 어긋나면 방울이 확정되는
+    // 순간 반대쪽으로 순간이동한다.
+    const _base=this.wandBaseX(W);
+    const _ax=this.wandMir>0 ? Math.min(W-40,_base+this.wandCenterOffset)
+                             : Math.max(40,  _base-this.wandCenterOffset);
+    const pose=this.soapPose(b,_ax,gy+(H-gy)*.30,age);
     b.x=pose.x; b.y=pose.y;
     // 부유는 떠오르기 시작한 이 순간부터다 — 감속도 여기서 시작한다.
     b.spinK = 1; b.floatT = now;
@@ -1714,12 +1724,12 @@ bgRGB(t, P){
     // 된다. 생성 지점은 언제나 이 고리 하나다.
     this.stepWandMotion(ax,ay,H,now,dt);
     this.stepWandHead(now,dt);
-    this.drawWand(ctx, ax, ay, H, now);
+    this.withWandMirror(ctx, ax, ()=>this.drawWand(ctx, ax, ay, H, now));
     if(!this.cur){
       // 고리에 걸린 빈 막 — 새로 걸릴 때 서서히 차오른다
       const k = this.anchorBorn ? Math.min(1,(now-this.anchorBorn)/500) : 1;
       const e = 1-Math.pow(1-k,3);
-      this.drawWandFilm(ctx, ax, ay, now, e);
+      this.withWandMirror(ctx, ax, ()=>this.drawWandFilm(ctx, ax, ay, now, e));
       ctx.save(); ctx.globalAlpha = .5*e; ctx.fillStyle='rgba(46,87,95,.8)';
       ctx.font = '600 12px ' + this.UIFONT; ctx.textAlign='center';
       ctx.fillText('음성 인식 대기', ax-4, ay+34*this.wandHeadScale+27);
@@ -1884,7 +1894,7 @@ bgRGB(t, P){
       }:null);
       ctx.restore();
     }
-    this.drawWand(ctx,ax,ay,H,now,true);
+    this.withWandMirror(ctx, ax, ()=>this.drawWand(ctx,ax,ay,H,now,true));
     this.collide(now);
     this.bubbles = this.bubbles.filter(b=>!b.gone);
 
@@ -2737,24 +2747,31 @@ bgRGB(t, P){
   //   여기 좌표는 '원본 좌표'다 — 0.80 이 화면에서는 왼쪽 약 20% 지점이 되고,
   //   거기서 wandCenterOffset 만큼 더 왼쪽으로 간다. 화면 왼쪽 = 원본 값을 키운다.
   WAND_SIDE = 0.80;
-  // ── 막대가 소리 나는 쪽을 따라간다 (바이노럴 전용) ──
-  // 스테레오가 없으면 이 아래는 전혀 동작하지 않고 WAND_SIDE 고정 — 기존 전시 동작 그대로다.
-  // 스테레오가 있으면 기준이 화면 중앙(0.5)으로 바뀌고 wandPan 만큼 좌우로 간다.
+  // ── 막대가 소리 난 쪽에 선다 (바이노럴 전용) ──
+  // 단방향이면 이 아래는 전혀 동작하지 않고 WAND_SIDE 고정 — 기존 전시 동작 그대로다.
   //
-  // ⚠️ 부호 주의 — 한 번 틀렸던 자리다. panK/panVoice 는 화면 기준이 아니라 **원본 좌표
-  // 기준**이다. 바람 원점 계산(WIND_ORIGIN.x + panK*PAN_SPAN)이 장면의 좌우 반전
-  // (drawScene 의 translate(W,0);scale(-1,1))을 반영하지 않은 채로 작가 확인을 받았고,
-  // PAN_INVERT=-1 이 그 반전을 흡수해 버렸기 때문이다. 그래서 여기서도 **더해야** 한다.
-  // 검산: 화면 왼쪽에 선 사람(panVoice +0.9)이면 0.5+0.9*0.32 = 0.788 로, 이 프로젝트가
-  // 처음부터 쓰던 고정값 WAND_SIDE=0.80(화면 왼쪽 20%)과 사실상 같은 자리가 나온다.
-  WAND_PAN_SPAN = 0.32;  // 화면 폭의 ±32% — 중앙 기준 18%~82% 사이를 움직인다
+  // 양방향(바이노럴)에서는 막대를 좌우 **두 고정 자리** 중 하나에 둔다. 하나를 연속으로
+  // 끌고 다니지 않는 이유는, 그러려면 위치·기울기·머리 그래픽·방울이 걸리는 쪽·방울 확정
+  // 좌표의 부호가 전부 맞아야 하는데 거기에 장면 전체의 좌우 반전까지 겹쳐서다 — 실제로
+  // 그 부호를 두 번 틀렸다. 두 자리로 고정하면 각자 제 방향으로 그리면 끝이라 뒤집는 코드가
+  // 사라지고, 오른쪽 자리는 왼쪽 자리의 거울(1 - WAND_SIDE)이라 부호가 한 번만 맞으면 된다.
   panVoice = 0;          // 말소리가 나는 쪽(원본 좌표 기준, + 가 화면 왼쪽)
-  wandPan = 0;           // 막대가 실제로 가 있는 쪽. 방울을 만드는 중·입김 중에는 멈춘다
-  wandBaseX(W){
-    if(this.micCh < 2) return W*this.WAND_SIDE;
-    // 하한 0.20 은 여유다. 방울은 막대보다 원본 -x 쪽(화면 오른쪽)에 soapPort 만큼 더 나가는데
-    // 그 폭이 큰 방울에서 200px 가까이 되므로, 0.20W 미만으로 내리면 화면 오른쪽으로 빠진다.
-    return W*Math.max(0.20, Math.min(0.85, 0.5 + this.wandPan*this.WAND_PAN_SPAN));
+  wandMir = 1;           // +1 = 왼쪽 막대(기존 자리), -1 = 오른쪽 막대(그 거울)
+  wandBaseX(W){ return W*(this.wandMir > 0 ? this.WAND_SIDE : 1 - this.WAND_SIDE); }
+  // 양방향을 쓸지 — 메뉴에서 고르고, 안 고르면(null) 스테레오가 잡히는지로 자동 판단한다.
+  dualWandOn(){ const d = this.state.dualWand; return (d == null) ? (this.micCh >= 2) : !!d; }
+  // 오른쪽 막대는 왼쪽 막대를 앵커 기준으로 거울에 비춘 것이다. 좌표 부호를 곳곳에 흩뿌리는
+  // 대신 캔버스 변환 한 번으로 통째 뒤집는다 — translate(2ax,0);scale(-1,1) 은 x=ax 를
+  // 고정점으로 좌우를 바꾼다.
+  // ⚠️ 이 안에서 fillText 를 부르면 글자가 거꾸로 나온다. 장면이 이미 한 번 반전돼 있고
+  //   rightwardContext 가 글자마다 무조건 한 번 되뒤집는 프록시라, 반전이 하나 더 겹치면
+  //   보정이 어긋난다. 막대 그리기(drawWand/drawWandFilm)에는 글자가 없어서 안전하지만,
+  //   '음성 인식 대기' 안내문은 이 바깥에서 찍어야 한다.
+  withWandMirror(ctx, ax, fn){
+    if(this.wandMir > 0){ fn(); return; }
+    ctx.save();
+    ctx.translate(2*ax, 0); ctx.scale(-1, 1);
+    try{ fn(); } finally{ ctx.restore(); }
   }
   centeredWandAnchor(W,now){
     if(this.cur){
@@ -2764,13 +2781,17 @@ bgRGB(t, P){
       // Translate the whole reference arrangement; never stretch its connecting film.
       this.wandCenterOffset=this.soapPort(live).x*sx+8+76*p;
     }
-    // 화면 왼쪽 가장자리에서 40px 안쪽을 넘지 않게 (반전 후 x = W - 값)
-    return Math.min(W-40, this.wandBaseX(W)+this.wandCenterOffset);
+    // 화면 가장자리에서 40px 안쪽을 넘지 않게 (반전 후 x = W - 값).
+    // 오른쪽 막대는 거울이라 오프셋을 빼고 반대쪽 가장자리를 막는다.
+    const base = this.wandBaseX(W);
+    return this.wandMir > 0 ? Math.min(W-40, base + this.wandCenterOffset)
+                            : Math.max(40,   base - this.wandCenterOffset);
   }
   soapPose(b,ax,ay,age){
     // 원래 궤적 그대로 — 출발만 S곡선으로 (첫 프레임에 툭 튀어나오지 않게)
     const t=Math.max(0,age)/470, p=1-Math.exp(-t)*(1+t), port=this.soapPort(b);
-    return {x:ax-port.x-8-76*p,y:ay-port.y-22*p,p};
+    // 가로 오프셋에만 거울 부호가 붙는다 — 오른쪽 막대에서는 방울이 반대쪽으로 나온다.
+    return {x:ax-(port.x+8+76*p)*this.wandMir,y:ay-port.y-22*p,p};
   }
   // Visual-only head size follows the same radius used by the live bubble.
   wandHeadScale = 1;
@@ -2793,13 +2814,9 @@ bgRGB(t, P){
     const level=seg?Math.max(0,Math.min(1,seg.lvl)):0;
     // Let a louder voice visibly lay the wand down and flex its shaft.
     const strength=Math.sqrt(level);
-    // 막대가 화면 어느 쪽에 있느냐에 따라 기우는 방향을 뒤집는다 — 오른쪽에 선 막대가
-    // 왼쪽에 있을 때와 같은 방향으로 기울면 거꾸로 보인다. 부호만 바꾸면 아래 평활(τ240ms)이
-    // 수직을 지나며 알아서 돌려 세운다. 가운데 근처(±0.15)에서는 직전 쪽을 유지해 깜빡이지 않게.
-    // wandPan 이 **양수면 화면 왼쪽**이다(wandBaseX 주석 참조) — 거기가 기존 자리이므로 +1.
-    if(this.wandPan > 0.15) this._wandFlip = 1;
-    else if(this.wandPan < -0.15) this._wandFlip = -1;
-    const target=(.24+.48*strength)*(this._wandFlip || 1);
+    // ⚠️ 기울기 부호는 여기서 건드리지 않는다. 오른쪽 막대는 withWandMirror 의 캔버스
+    //   변환이 통째로 뒤집으므로, 각도까지 음수로 만들면 두 번 뒤집혀 원래대로 돌아온다.
+    const target=.24+.48*strength;
     const bendTarget=.06+.22*strength;
     if(!releasing){
       const k=1-Math.exp(-Math.max(0,dt)/240);
@@ -3177,6 +3194,13 @@ bgRGB(t, P){
       setR3d: ()=>{ if(this.gl3d) this.setState({render3d:true}); },
       setR2d: ()=>this.setState({render3d:false}),
       recogWSOn: s.useRecogWS, recogWSOff: !s.useRecogWS,
+      wandAuto: s.dualWand == null,
+      wandDualOn: s.dualWand === true || (s.dualWand == null && this.micCh >= 2),
+      wandModeLabel: s.dualWand == null ? (this.micCh >= 2 ? '자동 · 양방향' : '자동 · 단방향')
+                                        : (s.dualWand ? '양방향' : '단방향'),
+      setWandAuto: ()=>this.setState({dualWand:null}),
+      setWandSingle: ()=>this.setState({dualWand:false}),
+      setWandDual: ()=>this.setState({dualWand:true}),
       setRecogWS: ()=>this.setState({useRecogWS:true}, ()=>this.connectRecogWS()),
       setRecogFormant: ()=>this.setState({useRecogWS:false}, ()=>this.disconnectRecogWS()),
       recogStatusLabel: ({off:'꺼짐', connecting:'연결 중…', live:'연결됨', lost:'서버 대기 중 · 포먼트로 대체'})[s.recogStatus] || s.recogStatus,
@@ -3276,6 +3300,30 @@ bgRGB(t, P){
                           {v.srWarnMsg}
                         </span>
                       ) : null}
+                    </div>
+                    <div style={{display:"flex",flexDirection:"column",gap:"6px"}}>
+                      <span style={{display:"flex",justifyContent:"space-between"}}>
+                        <span style={{color:"var(--color-neutral-600)",fontWeight:"500"}}>
+                          마이크 방향
+                        </span>
+                        <span style={{fontSize:"11.5px",fontWeight:"600",color: v.wandDualOn ? "var(--color-accent-700)" : "var(--color-neutral-500)"}}>
+                          {v.wandModeLabel}
+                        </span>
+                      </span>
+                      <div style={{display:"flex",gap:"6px"}}>
+                        <button className={v.wandAuto ? "btn btn-primary" : "btn btn-secondary"} onClick={v.setWandAuto} style={{flex:"1",padding:"6px 0",fontSize:"12.5px"}}>
+                          자동
+                        </button>
+                        <button className={(!v.wandAuto && !v.wandDualOn) ? "btn btn-primary" : "btn btn-secondary"} onClick={v.setWandSingle} style={{flex:"1",padding:"6px 0",fontSize:"12.5px"}}>
+                          단방향
+                        </button>
+                        <button className={(!v.wandAuto && v.wandDualOn) ? "btn btn-primary" : "btn btn-secondary"} onClick={v.setWandDual} style={{flex:"1",padding:"6px 0",fontSize:"12.5px"}}>
+                          양방향
+                        </button>
+                      </div>
+                      <span style={{fontSize:"11.5px",color:"var(--color-neutral-500)",lineHeight:"1.5"}}>
+                        양방향(바이노럴 마이크)이면 소리가 난 쪽에 막대가 서고 방울도 거기서 나옵니다. 자동은 마이크가 2채널로 열렸는지로 판단합니다. 쪽은 발성이 끝난 뒤에만 바뀌므로, 자리를 옮기면 다음 방울부터 반영됩니다.
+                      </span>
                     </div>
                     <label style={{display:"flex",flexDirection:"column",gap:"6px"}}>
                       <span style={{display:"flex",justifyContent:"space-between"}}>

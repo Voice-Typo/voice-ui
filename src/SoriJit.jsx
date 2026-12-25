@@ -153,7 +153,10 @@ export default class SoriJit extends React.Component {
     // 너무 붙어 발성이 거의 안 잡혔다. 0.02*8 = 0.16 이 암소음과 말소리 사이 한가운데다.
     // 게인이 1 이면 종전 기본값 0.05 가 그대로 유지된다(max 때문에).
     menuOpen:false, sens:1.2, thresh:(THRESH_OVERRIDE != null ? THRESH_OVERRIDE : Math.max(0.05, 0.02*MIC_GAIN)), basePitch:190, calibrating:false,
-    dualWand:null,   // 막대 자리: null = 스테레오 여부로 자동 판단 / true = 양방향 / false = 단방향
+    // 막대 자리. 기본 단방향(막대 하나) — 메뉴에서 양방향을 눌러야 둘이 선다.
+    // 채널 수로 자동 판별하던 걸 뺐다: 노트북 내장 마이크도 모노를 복제해 2채널로 보고해서,
+    // 단일 마이크인데 흐린 막대가 하나 더 서는 일이 실제로 있었다.
+    dualWand:false,
     endHold:320, sizeMul:1, vowelTol:0.6, meters:true, graph:true, useRecogWS:true, recogStatus:'off', freeze:false,
     bgMode:'off', bgDepth:0, bgShift:0.45, render3d:true, gl3dStatus:'loading',   // bgShift: 배경과 발화색의 파장 간격   // bgDepth: 배경 진하기 (0 아주 연하게 … 1 원색)
     srWarn:'', recogRefF0:null };   // srWarn: AudioContext 샘플레이트가 48000 이 아닐 때의 경고 / recogRefF0: 서버 캘리브레이션이 돌려준 기준 피치
@@ -2821,7 +2824,7 @@ bgRGB(t, P){
   wandMir = 1;           // +1 = 왼쪽 막대(기존 자리), -1 = 오른쪽 막대(그 거울)
   wandBaseX(W){ return W*(this.wandMir > 0 ? this.WAND_SIDE : 1 - this.WAND_SIDE); }
   // 양방향을 쓸지 — 메뉴에서 고르고, 안 고르면(null) 스테레오가 잡히는지로 자동 판단한다.
-  dualWandOn(){ const d = this.state.dualWand; return (d == null) ? (this.micCh >= 2) : !!d; }
+  dualWandOn(){ return !!this.state.dualWand && this.micCh >= 2; }
   // 오른쪽 막대는 왼쪽 막대를 앵커 기준으로 거울에 비춘 것이다. 좌표 부호를 곳곳에 흩뿌리는
   // 대신 캔버스 변환 한 번으로 통째 뒤집는다 — translate(2ax,0);scale(-1,1) 은 x=ax 를
   // 고정점으로 좌우를 바꾼다.
@@ -3281,11 +3284,9 @@ bgRGB(t, P){
       setR3d: ()=>{ if(this.gl3d) this.setState({render3d:true}); },
       setR2d: ()=>this.setState({render3d:false}),
       recogWSOn: s.useRecogWS, recogWSOff: !s.useRecogWS,
-      wandAuto: s.dualWand == null,
-      wandDualOn: s.dualWand === true || (s.dualWand == null && this.micCh >= 2),
-      wandModeLabel: s.dualWand == null ? (this.micCh >= 2 ? '자동 · 양방향' : '자동 · 단방향')
-                                        : (s.dualWand ? '양방향' : '단방향'),
-      setWandAuto: ()=>this.setState({dualWand:null}),
+      wandDualOn: !!s.dualWand,
+      wandModeLabel: !s.dualWand ? '단방향'
+                   : (this.micCh >= 2 ? '양방향' : '양방향 (마이크 1채널 — 꺼짐)'),
       setWandSingle: ()=>this.setState({dualWand:false}),
       setWandDual: ()=>this.setState({dualWand:true}),
       setRecogWS: ()=>this.setState({useRecogWS:true}, ()=>this.connectRecogWS()),
@@ -3398,18 +3399,15 @@ bgRGB(t, P){
                         </span>
                       </span>
                       <div style={{display:"flex",gap:"6px"}}>
-                        <button className={v.wandAuto ? "btn btn-primary" : "btn btn-secondary"} onClick={v.setWandAuto} style={{flex:"1",padding:"6px 0",fontSize:"12.5px"}}>
-                          자동
-                        </button>
-                        <button className={(!v.wandAuto && !v.wandDualOn) ? "btn btn-primary" : "btn btn-secondary"} onClick={v.setWandSingle} style={{flex:"1",padding:"6px 0",fontSize:"12.5px"}}>
+                        <button className={!v.wandDualOn ? "btn btn-primary" : "btn btn-secondary"} onClick={v.setWandSingle} style={{flex:"1",padding:"6px 0",fontSize:"12.5px"}}>
                           단방향
                         </button>
-                        <button className={(!v.wandAuto && v.wandDualOn) ? "btn btn-primary" : "btn btn-secondary"} onClick={v.setWandDual} style={{flex:"1",padding:"6px 0",fontSize:"12.5px"}}>
+                        <button className={v.wandDualOn ? "btn btn-primary" : "btn btn-secondary"} onClick={v.setWandDual} style={{flex:"1",padding:"6px 0",fontSize:"12.5px"}}>
                           양방향
                         </button>
                       </div>
                       <span style={{fontSize:"11.5px",color:"var(--color-neutral-500)",lineHeight:"1.5"}}>
-                        양방향(바이노럴 마이크)이면 소리가 난 쪽에 막대가 서고 방울도 거기서 나옵니다. 자동은 마이크가 2채널로 열렸는지로 판단합니다. 쪽은 발성이 끝난 뒤에만 바뀌므로, 자리를 옮기면 다음 방울부터 반영됩니다.
+                        기본은 단방향(막대 하나)입니다. 양방향은 바이노럴 마이크를 꽂았을 때만 켜세요 — 양쪽에 막대가 서고 소리가 난 쪽에서 방울이 나옵니다. 마이크가 1채널이면 켜도 동작하지 않습니다. 자동 판별은 넣지 않았습니다: 내장 마이크도 모노를 복제해 2채널로 보고하는 경우가 있어 믿을 수 없습니다.
                       </span>
                     </div>
                     <label style={{display:"flex",flexDirection:"column",gap:"6px"}}>

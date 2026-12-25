@@ -774,12 +774,23 @@ export default class SoriJit extends React.Component {
   // 입김 전용 세기 — loudNorm 과 달리 상한이 없다.
   // loudNorm 은 개인 기준 +12dB 에서 2.0 으로 포화하는데, 입김은 말소리보다 훨씬 크게
   // 들어와 거의 다 천장에 붙는다(실측 rawRms 0.19 / 0.53 / 0.99 가 전부 strength 2).
-  // 그래서 개인 기준 대비 dB 를 그대로 쓰고 -10 ~ +24dB 를 0~1 로 편다.
-  // 실측 대응: 약 0.14 / 중 0.40 / 강 0.72 / 최대 1.00
+  // 그래서 개인 기준(lvlRef) 대비 dB 를 그대로 쓴다.
+  //
+  // ⚠️ 폭(-10~+24dB, 34dB)을 ASMR 마이크 한 대만 보고 잡았던 게 틀렸다. 실제로는
+  // 입김이 말소리보다 그렇게 크지 않다 — 마이크 두 대 실측이 일치한다:
+  //     ASMR(게인8)  센 입김 -42.7dB / lvlRef -48.7  →  +6.0
+  //     노트북 내장  센 입김 -10.2dB / lvlRef 약 -15  →  +4.8
+  // 즉 "센 입김 = 평소 목소리 +5dB" 다. 34dB 폭으로 펴면 센 입김이 0.435 밖에 안 나와
+  // 돌풍 문턱(0.45)을 못 넘고, 아무리 세게 불어도 살랑임 구간에 갇힌다(실측 증상).
+  // 기준 -6dB 를 0, +10dB 를 1 로 두는 16dB 폭이 맞다. 그러면 문턱 0.45 가 기준 +1.2dB
+  // 근처에 놓여 "평소 목소리보다 크게 불면 날아간다"가 된다.
+  // 실측 대응: 이 마이크 센 입김 0.68 / ASMR 센 입김 0.75 — 둘 다 넉넉히 돌풍이다.
+  WIND_DB_LO = -6;   // 기준 대비 이만큼부터 바람으로 친다
+  WIND_DB_SPAN = 16; // 이만큼 위가 최대 세기
   windStrength(){
     const L = 20*Math.log10(Math.max(this.rawRms, 1e-7));
     const ref = (this.lvlRef != null) ? this.lvlRef : this.SIZE_DB_HI;
-    return Math.max(0, Math.min(1, (L - ref + 10) / 34));
+    return Math.max(0, Math.min(1, (L - ref - this.WIND_DB_LO) / this.WIND_DB_SPAN));
   }
 
   // ── 바이노럴 입김 방향 ──

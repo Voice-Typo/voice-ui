@@ -34,7 +34,8 @@ const RECOG_WS_URL = resolveRecogWsUrl();
 // 아직 측정된 바 없음(게이팅 곡선은 고립 지속 모음으로만 그렸다).
 function resolveConfGate() {
   const v = new URLSearchParams(location.search).get('gate');
-  if (v == null || v === '' || v === '0') return null;
+  if (v === '0') return null;                 // 명시적으로만 끈다
+  if (v == null || v === '') return true;     // 기본 ON — 서버 판정(0.90)
   const n = parseFloat(v);
   return (Number.isFinite(n) && n > 0 && n < 1) ? n : true;   // true = 서버 판정 사용
 }
@@ -115,7 +116,7 @@ const MONO_SRC = resolveMonoSrc();
 // 바람 세기(windK)에 비례해 방울을 원점 반대 방향으로 가속한다. 약하면 살짝 밀렸다
 // 부유 코드의 속도 추종이 되돌리고, 세면 flying 이 서서 벽 반사를 무시하고 화면 밖으로
 // 나간 뒤 제거된다. 터뜨리기가 하던 "화면 비우기" 역할을 날아가며 대신한다.
-const WIND_BLOW = new URLSearchParams(location.search).get('wind') === '1';
+const WIND_BLOW = new URLSearchParams(location.search).get('wind') !== '0';   // 기본 ON, ?wind=0 으로만 끈다
 
 // 바람이 불어오는 원점의 **기준점** — 화면 폭·높이에 대한 비율. 방울은 이 점의 반대쪽으로 밀린다.
 // 실제 x 는 여기에 바이노럴 좌우차(panK)를 더해서 쓴다: WIND_ORIGIN.x + panK*PAN_SPAN.
@@ -229,7 +230,7 @@ export default class SoriJit extends React.Component {
     if(this.state.useRecogWS) this.connectRecogWS();
     this.raf = requestAnimationFrame(this.loop);
   }
-  componentWillUnmount(){ cancelAnimationFrame(this.raf); if(this.gl3d) this.gl3d.dispose(); window.removeEventListener('resize', this.onResize);
+  componentWillUnmount(){ cancelAnimationFrame(this.raf); clearTimeout(this._autoCalT); if(this.gl3d) this.gl3d.dispose(); window.removeEventListener('resize', this.onResize);
     window.removeEventListener('mousemove', this.onDragMove); window.removeEventListener('mouseup', this.onDragUp);
     if(this.canvasRef.current) this.canvasRef.current.removeEventListener('mousedown', this.onDragDown);
     this.disconnectRecogWS(); if(this.ac) this.ac.close(); if(this.stream) this.stream.getTracks().forEach(t=>t.stop()); }
@@ -569,6 +570,14 @@ export default class SoriJit extends React.Component {
         this.pcmSink = sink;
       }catch(e){ console.error('[mic] PCM 업스트림 워크릿 로드 실패 — 인식 서버로 오디오가 전송되지 않습니다:', e); }
       this.setState({running:true, err:''});
+      // ── 암소음 자동 측정을 켤 때 스스로 한 번 돌린다 ──
+      // 지속되는 암소음은 정의상 '지속'이라 BLOW_HOLD_MS 로 안 걸러지고, 실제로 걸러주는 건
+      // thresh 하나뿐이다. 그런데 그 값을 정하는 건 지금까지 사람이 누르는 버튼이었다 —
+      // 무인 운영에서는 누를 사람이 없고, 기본값이 현장보다 낮으면 암소음이 입김으로 잡혀
+      // 방울이 저절로 터지거나(기존) windLock 이 안 풀려 발성이 아예 막힌다(실측 사고).
+      // 600ms 는 마이크·AudioContext 가 자리잡는 시간이다. 그 전에 재면 0 이 섞인다.
+      // 재는 동안 누가 말하면 calibMax 가 튀는데, 그건 측정 쪽에서 거부한다(bad 판정).
+      this._autoCalT = setTimeout(()=>{ if(this.state.running) this.calibrateNoise(); }, 600);
     }catch(e){ this.setState({err:'마이크 권한이 필요합니다. 브라우저 설정에서 허용해 주세요.'}); }
   };
 
@@ -984,8 +993,12 @@ export default class SoriJit extends React.Component {
       if(this.calibEnd){
         this.calibMax = Math.max(this.calibMax, level);
         if(now > this.calibEnd){
-          const t = Math.min(.2, Math.max(.03, this.calibMax*1.8+.02));
-          this.calibEnd = 0; this.setState({thresh:+t.toFixed(3), calibrating:false});
+          const hi = .2*MIC_GAIN, lo = .03*MIC_GAIN;
+          const t = Math.min(hi, Math.max(lo, this.calibMax*1.8+.02*MIC_GAIN));
+          const bad = this.calibMax > .35*MIC_GAIN;   // 재는 동안 누가 말했다 — 기준을 올리지 않는다
+          this.calibEnd = 0;
+          if(bad) { console.warn('[calib] 측정 중 큰 소리가 들어왔다(level', +this.calibMax.toFixed(3), ') — 문턱을 그대로 둔다'); this.setState({calibrating:false}); }
+          else this.setState({thresh:+t.toFixed(3), calibrating:false});
         }
       }
       // 타자·박수 등 피치 없는 잡음 차단 — f0 가 있어야 발성으로 인정(250ms 여유)

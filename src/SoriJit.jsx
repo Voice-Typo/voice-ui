@@ -110,9 +110,6 @@ function resolveMonoSrc() {
 }
 const MONO_SRC = resolveMonoSrc();
 
-// ?wandfreeze=1 — 방울을 만드는 중에는 막대를 그 자리에 얼려둔다. 기본은 꺼짐(미끄러지기).
-// 둘 중 어느 쪽이 나은지는 보고 정할 사안이라 한 세션에서 비교할 수 있게 쿼리로 뒀다.
-const WAND_FREEZE = new URLSearchParams(location.search).get('wandfreeze') === '1';
 
 // ?wind=1 — 입김을 "터뜨리기" 대신 "밀어내기"로. 기본 꺼짐.
 // 바람 세기(windK)에 비례해 방울을 원점 반대 방향으로 가속한다. 약하면 살짝 밀렸다
@@ -1022,15 +1019,14 @@ export default class SoriJit extends React.Component {
       // ── 막대(방울 생성 위치)가 소리 나는 쪽을 따라간다 ──
       // 바람 방향(panK)과 따로 둔다. panK 는 입김 때만 잡히고 날아가는 동안 걸려 있어야 하지만,
       // 막대는 '사람이 어디 있나'라서 말소리로도 갱신돼야 한다.
-      if(this.panFresh) this.panVoice += (this.panRaw*this.PAN_INVERT - this.panVoice)*0.08;
-      // 방울을 만드는 중에 막대를 어떻게 할지 — 아직 작가가 고르는 중이라 쿼리로 뺐다.
-      //  기본(미끄러지기): 만들던 방울이 고리에 걸린 채 따라 옮겨온다. 지연이 없다.
-      //  ?wandfreeze=1(얼리기): 그 발성은 제자리에 남고 다음 방울부터 옮겨간다. 한 방울 지연.
-      // 미끄러질 때 발성 중에는 느리게 간다(260 vs 100ms). 빠르면 '들고 가는' 게 아니라
-      // '튀는' 걸로 보이고, 한 발성 안의 측정 흔들림이 그대로 좌우 떨림이 된다.
-      if(!(WAND_FREEZE && this.cur)){
-        this.wandPan += (this.panVoice - this.wandPan)*Math.min(1, dt/(this.cur ? 260 : 100));
-      }
+      // 막대는 **말소리만** 따라간다. 입김으로는 갱신하지 않는다 — 입김 방향은 바람(panK)이
+      // 따로 쓰고, 막대까지 같이 움직이면 부는 동안 생성 지점이 미끄러져 거슬린다.
+      if(voiced && this.panFresh) this.panVoice += (this.panRaw*this.PAN_INVERT - this.panVoice)*0.08;
+      // 막대는 조용한 사이에만 옮겨간다 — 방울을 만드는 중(this.cur)에도, 입김 중·직후
+      // (windLock)에도 그대로 둔다. 만들던 방울이 고리에 걸려 있어서 이때 옮기면 방울이
+      // 화면을 가로질러 미끄러지는데, 작가 판단으로 그 쪽이 별로다.
+      // 대가는 한 방울의 지연이다: 자리를 옮기면 그 발성은 제자리에 남고 다음 방울부터 간다.
+      if(!this.cur && !windLock) this.wandPan += (this.panVoice - this.wandPan)*Math.min(1, dt/100);
       // ?diag=1 전용 — 네 조건을 각각 찍어 어디서 막히는지 드러낸다. 소리가 있을 때만, 150ms 간격.
       if(DIAG && this.rawRms > 0.004 && now - (this._diagT||0) > 150){
         this._diagT = now;
@@ -2778,7 +2774,12 @@ bgRGB(t, P){
     const level=seg?Math.max(0,Math.min(1,seg.lvl)):0;
     // Let a louder voice visibly lay the wand down and flex its shaft.
     const strength=Math.sqrt(level);
-    const target=.24+.48*strength;
+    // 막대가 화면 어느 쪽에 있느냐에 따라 기우는 방향을 뒤집는다 — 오른쪽에 선 막대가
+    // 왼쪽에 있을 때와 같은 방향으로 기울면 거꾸로 보인다. 부호만 바꾸면 아래 평활(τ240ms)이
+    // 수직을 지나며 알아서 돌려 세운다. 가운데 근처(±0.15)에서는 직전 쪽을 유지해 깜빡이지 않게.
+    if(this.wandPan > 0.15) this._wandFlip = -1;
+    else if(this.wandPan < -0.15) this._wandFlip = 1;
+    const target=(.24+.48*strength)*(this._wandFlip || 1);
     const bendTarget=.06+.22*strength;
     if(!releasing){
       const k=1-Math.exp(-Math.max(0,dt)/240);

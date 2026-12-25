@@ -580,7 +580,7 @@ export default class SoriJit extends React.Component {
       // 방울이 저절로 터지거나(기존) windLock 이 안 풀려 발성이 아예 막힌다(실측 사고).
       // 600ms 는 마이크·AudioContext 가 자리잡는 시간이다. 그 전에 재면 0 이 섞인다.
       // 재는 동안 누가 말하면 calibMax 가 튀는데, 그건 측정 쪽에서 거부한다(bad 판정).
-      this._autoCalT = setTimeout(()=>{ if(this.state.running) this.calibrateNoise(); }, 600);
+      this._autoCalN = 0; this.scheduleAutoCal(600);
     }catch(e){ this.setState({err:'마이크 권한이 필요합니다. 브라우저 설정에서 허용해 주세요.'}); }
   };
 
@@ -1027,13 +1027,18 @@ export default class SoriJit extends React.Component {
       }
       if(this.calibEnd){
         this.calibMax = Math.max(this.calibMax, level);
-        if(now > this.calibEnd){
+        const bad = this.calibMax > .35*MIC_GAIN;   // 재는 동안 누가 말했다 — 기준을 올리지 않는다
+        // 자동 측정은 소리가 들어온 순간 바로 포기한다. 끝까지 기다릴 이유가 없고,
+        // 기다리면 그만큼 '측정 중' 상태가 길어진다. 잠시 뒤 다시 시도한다.
+        if(bad && this._autoCal){
+          this.calibEnd = 0; this.setState({calibrating:false});
+          this.scheduleAutoCal(5000);
+        } else if(now > this.calibEnd){
           const hi = .2*MIC_GAIN, lo = .03*MIC_GAIN;
           const t = Math.min(hi, Math.max(lo, this.calibMax*1.8+.02*MIC_GAIN));
-          const bad = this.calibMax > .35*MIC_GAIN;   // 재는 동안 누가 말했다 — 기준을 올리지 않는다
           this.calibEnd = 0;
           if(bad) { console.warn('[calib] 측정 중 큰 소리가 들어왔다(level', +this.calibMax.toFixed(3), ') — 문턱을 그대로 둔다'); this.setState({calibrating:false}); }
-          else this.setState({thresh:+t.toFixed(3), calibrating:false});
+          else { console.log('[calib] 암소음 문턱', +t.toFixed(3), this._autoCal ? '(자동)' : '(수동)'); this.setState({thresh:+t.toFixed(3), calibrating:false}); }
         }
       }
       // 타자·박수 등 피치 없는 잡음 차단 — f0 가 있어야 발성으로 인정(250ms 여유)
@@ -1046,6 +1051,9 @@ export default class SoriJit extends React.Component {
       // 끊겨 발성이 바람으로 잡혔다. 실측: 진짜 입김 breathK 0.522~0.608 / 오작동 0.002~0.005
       // — 100배 차이라 BREATH_FLAT(0.25) 으로 양쪽 다 넉넉히 갈린다.
       // ⚠️ 이 블록은 반드시 voiced 판정보다 **위에** 있어야 한다 — 아래 windLock 이 voiced 를 막는다.
+      // 암소음 측정 중 입력을 막는 건 **수동 버튼일 때만**이다. 그때는 "조용히 하세요"라고
+      // 안내하므로 막는 게 맞지만, 자동 측정은 관람객이 모르니 막으면 첫 발성이 씹힌다.
+      const calBlock = this.state.calibrating && !this._autoCal;
       // ⚠️ "직전에 음정이 없었을 것"이 반드시 들어가야 한다. 모음 꼬리는 숨이 섞여 평탄도가
       // 올라가는데 세기는 아직 크다 — 그러면 말하는 중에 입김으로 잡힌다. "아아아" 끊어 말하면
       // 음절 사이마다 걸려서 windLock 이 안 풀리고 발성이 통째로 막혔다(실측: 세기 94%,
@@ -1054,7 +1062,7 @@ export default class SoriJit extends React.Component {
       // 이건 박수 감지 때 겪은 것과 같은 구조다 — 입김은 조용함에서 솟아오르고, 모음 꼬리는
       // 이미 크던 소리가 잦아드는 것이다. 그 둘을 가르는 건 "방금 음정이 있었나"뿐이다.
       const tonalGap = now - (this._tonalT || -1e9) > this.BLOW_TONAL_GAP;
-      const breathy = !this.demo && !this.state.calibrating && pitch <= 0 && tonalGap && level > this.state.thresh*this.BLOW_GAIN && this.breathK > _breathFlat;
+      const breathy = !this.demo && !calBlock && pitch <= 0 && tonalGap && level > this.state.thresh*this.BLOW_GAIN && this.breathK > _breathFlat;
       // 입김은 세기가 자연히 출렁여서, 한 프레임만 조건을 벗어나도 250ms 누적이 0 으로
       // 초기화되면 사실상 성립하지 않는다(실측: level 0.07~0.29 가 문턱 0.09 를 들락거림).
       // 120ms 유예를 둬 짧은 출렁임은 넘기고, 진짜로 멈췄을 때만 리셋한다.
@@ -1069,7 +1077,7 @@ export default class SoriJit extends React.Component {
       // 300ms 와 바람이 아직 남아 있는 동안(windK)까지 잠근다. windK 는 아래에서 갱신되므로
       // 여기서는 직전 프레임 값이고, 그게 맞다(바람이 잦아드는 꼬리를 덮어야 한다).
       const windLock = (now - (this._blowOkT||0) < 300) || this.windK > 0.08;
-      const voiced = level > this.state.thresh && !this.state.calibrating && !windLock && (now - (this.lastF0T||-1e9) < 250);
+      const voiced = level > this.state.thresh && !calBlock && !windLock && (now - (this.lastF0T||-1e9) < 250);
       const _useWS = this.state.useRecogWS && !this.demo && this.recogFresh(now);
       if(voiced) vowel = this.demo ? demoV : (_useWS ? this.wsVowel() : this.classifyVowel());
       // 입김이 인정되는 순간 만들던 방울은 즉시 확정해 띄운다 — 그래야 그 방울이 바람을 받아
@@ -3246,7 +3254,25 @@ bgRGB(t, P){
     }
   };
 
+  // 자동 암소음 측정 예약. 수동 버튼과 달리 **발성을 막지 않는다** — 관람객은 측정이
+  // 도는 줄 모르니, 막으면 첫 발성이 통째로 씹힌다(실측: 켠 뒤 0.6~2.2초 사이 발성이
+  // 무시돼 "두 번째 아부터 뜬다"). 그래서 조용히 재기만 하고, 소리가 들어오면 포기한다.
+  // 전시는 무인이라 한 번 실패하면 끝이므로 몇 번 더 시도한다 — 조용한 틈은 언젠가 온다.
+  AUTO_CAL_TRIES = 4;
+  scheduleAutoCal(delay){
+    if((this._autoCalN||0) >= this.AUTO_CAL_TRIES) return;
+    clearTimeout(this._autoCalT);
+    this._autoCalT = setTimeout(()=>{
+      if(!this.state.running || this.state.calibrating) return;
+      this._autoCalN = (this._autoCalN||0)+1;
+      this._autoCal = true;
+      this.calibMax = 0; this.calibEnd = performance.now()+1600;
+      this.setState({calibrating:true});
+    }, delay);
+  }
+
   calibrateNoise = ()=>{
+    this._autoCal = false;   // 버튼으로 누른 것 — 이건 발성을 막는 게 맞다(조용히 하라고 안내한다)
     if(!this.state.running || this.state.calibrating) return;
     this.calibMax = 0; this.calibEnd = performance.now()+1600;
     this.setState({calibrating:true, recogRefF0:null});

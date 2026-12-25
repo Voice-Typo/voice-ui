@@ -988,10 +988,18 @@ export default class SoriJit extends React.Component {
       // 부분대역 평탄도가 높으면(배음 봉우리 없는 잡음) 피치를 지우고 발성 여유(lastF0T)도 끊는다.
       // WS f0 덮어쓰기 뒤에 둬야 서버 쪽 가짜 f0 도 함께 막힌다.
       this.breathK += (this.breathiness() - this.breathK)*0.5;
-      // 숨소리 차단이 pitch 와 lastF0T 를 지우기 **전에** "방금 음정이 있었다"를 따로 남긴다.
-      // 입김 판정(breathy)이 이걸 본다 — 아래 설명 참조.
-      if(pitch > 0) this._tonalT = now;
-      if(this.rawRms > 0.004*MIC_GAIN && this.breathK > _breathFlat){ pitch = -1; this.lastF0T = -1e9; }
+      const _breathNow = this.rawRms > 0.004*MIC_GAIN && this.breathK > _breathFlat;
+      // ⚠️ "방금 음정이 있었다"(_tonalT)는 **숨소리가 아닌 프레임에서만** 기록한다.
+      // 입김의 저역 웅웅거림은 자기상관에 가짜 주기를 만드는데, 그 가짜 피치로 기록하면
+      // 부는 내내 _tonalT 가 갱신돼 입김 판정이 영영 서지 않는다(실측: 바람이 거의 안 먹음).
+      if(!_breathNow && pitch > 0) this._tonalT = now;
+      if(_breathNow){
+        pitch = -1;
+        // 직전에 음정이 있었으면 발성 유예(lastF0T, 250ms)는 살려둔다. 빠른 "아아아아"는
+        // 음절 사이 꼬리에서 평탄도가 올라가는데, 거기서 유예를 지워버리면 다음 음절까지
+        // 발성이 끊긴다 — 천천히 "아 아 아" 하면 되고 빠르면 안 되던 이유다.
+        if(now - (this._tonalT || -1e9) > this.BLOW_TONAL_GAP) this.lastF0T = -1e9;
+      }
       // 휘파람 거부: 모델은 7모음+무음뿐이라 순음에도 확신 있는 모음을 낸다. breathiness()(평탄도)는
       // 순음이 모음보다 더 또렷한 배음이라 반대 방향으로 나와 못 잡고, 피치도 못 잡는다(관측 427Hz는
       // 여성 고음과 겹침). 저역(80~900Hz) 에너지 비율만이 둘을 가른다 — lowBandRatio() 참조.

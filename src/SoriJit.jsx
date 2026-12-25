@@ -2726,16 +2726,21 @@ bgRGB(t, P){
   // ── 막대가 소리 나는 쪽을 따라간다 (바이노럴 전용) ──
   // 스테레오가 없으면 이 아래는 전혀 동작하지 않고 WAND_SIDE 고정 — 기존 전시 동작 그대로다.
   // 스테레오가 있으면 기준이 화면 중앙(0.5)으로 바뀌고 wandPan 만큼 좌우로 간다.
-  // ⚠️ 부호: 장면이 좌우 반전돼 그려지므로(drawScene 의 translate(W,0);scale(-1,1))
-  //   화면 오른쪽(wandPan +1)은 원본 좌표에서 **빼야** 한다.
+  //
+  // ⚠️ 부호 주의 — 한 번 틀렸던 자리다. panK/panVoice 는 화면 기준이 아니라 **원본 좌표
+  // 기준**이다. 바람 원점 계산(WIND_ORIGIN.x + panK*PAN_SPAN)이 장면의 좌우 반전
+  // (drawScene 의 translate(W,0);scale(-1,1))을 반영하지 않은 채로 작가 확인을 받았고,
+  // PAN_INVERT=-1 이 그 반전을 흡수해 버렸기 때문이다. 그래서 여기서도 **더해야** 한다.
+  // 검산: 화면 왼쪽에 선 사람(panVoice +0.9)이면 0.5+0.9*0.32 = 0.788 로, 이 프로젝트가
+  // 처음부터 쓰던 고정값 WAND_SIDE=0.80(화면 왼쪽 20%)과 사실상 같은 자리가 나온다.
   WAND_PAN_SPAN = 0.32;  // 화면 폭의 ±32% — 중앙 기준 18%~82% 사이를 움직인다
-  panVoice = 0;          // 소리 나는 쪽(화면 기준). 말소리·입김 가리지 않고 따라간다
-  wandPan = 0;           // 막대가 실제로 가 있는 쪽. 방울을 만드는 중에는 멈춘다
+  panVoice = 0;          // 말소리가 나는 쪽(원본 좌표 기준, + 가 화면 왼쪽)
+  wandPan = 0;           // 막대가 실제로 가 있는 쪽. 방울을 만드는 중·입김 중에는 멈춘다
   wandBaseX(W){
     if(this.micCh < 2) return W*this.WAND_SIDE;
     // 하한 0.20 은 여유다. 방울은 막대보다 원본 -x 쪽(화면 오른쪽)에 soapPort 만큼 더 나가는데
     // 그 폭이 큰 방울에서 200px 가까이 되므로, 0.20W 미만으로 내리면 화면 오른쪽으로 빠진다.
-    return W*Math.max(0.20, Math.min(0.85, 0.5 - this.wandPan*this.WAND_PAN_SPAN));
+    return W*Math.max(0.20, Math.min(0.85, 0.5 + this.wandPan*this.WAND_PAN_SPAN));
   }
   centeredWandAnchor(W,now){
     if(this.cur){
@@ -2777,8 +2782,9 @@ bgRGB(t, P){
     // 막대가 화면 어느 쪽에 있느냐에 따라 기우는 방향을 뒤집는다 — 오른쪽에 선 막대가
     // 왼쪽에 있을 때와 같은 방향으로 기울면 거꾸로 보인다. 부호만 바꾸면 아래 평활(τ240ms)이
     // 수직을 지나며 알아서 돌려 세운다. 가운데 근처(±0.15)에서는 직전 쪽을 유지해 깜빡이지 않게.
-    if(this.wandPan > 0.15) this._wandFlip = -1;
-    else if(this.wandPan < -0.15) this._wandFlip = 1;
+    // wandPan 이 **양수면 화면 왼쪽**이다(wandBaseX 주석 참조) — 거기가 기존 자리이므로 +1.
+    if(this.wandPan > 0.15) this._wandFlip = 1;
+    else if(this.wandPan < -0.15) this._wandFlip = -1;
     const target=(.24+.48*strength)*(this._wandFlip || 1);
     const bendTarget=.06+.22*strength;
     if(!releasing){

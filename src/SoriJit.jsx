@@ -849,9 +849,9 @@ export default class SoriJit extends React.Component {
   }
 
   // 전시장(갤러리) 기준 — 마이크 바로 치지 않는 한 발화 문턱보다 또렷이 커야 바람으로 인정한다.
-  WIND_VMAX = 18;       // 바람 최대 속도 px/프레임 (?wind=1 전용). 세기 1.0 일 때 도달한다
-  WIND_PUSH = 0.18;     // 목표 속도로 수렴하는 속도. 크면 반응이 빠르고 뻣뻣하다
-  WIND_FLY  = 0.45;     // 세기가 이보다 크면 벽 반사를 무시하고 화면 밖으로 날아간다
+  WIND_VMAX = 34;       // 바람 최대 속도 px/프레임 (?wind=1 전용). 세기 1.0 일 때 도달한다
+  WIND_PUSH = 0.30;     // 목표 속도로 수렴하는 속도. 크면 반응이 빠르고 뻣뻣하다
+  WIND_FLY  = 0.30;     // 세기가 이보다 크면 벽 반사를 무시하고 화면 밖으로 날아간다
   BLOW_HOLD_MS = 250;   // 이만큼 이어져야 입김(바람)으로 인정 (180→250, 전시장 잡음 대비 보수화)
   BLOW_GAIN = 1.8;       // 발성 문턱(thresh)의 몇 배 이상이어야 하나 (1.3→1.8, 발성 문턱보다 확실히
                          // 커야 하지 근소하게 넘는 정도면 안 됨 — 관람객 말소리·현장 소음 오작동 방지)
@@ -1038,9 +1038,14 @@ export default class SoriJit extends React.Component {
       // 반대쪽으로 순간이동한다. 대가는 한 방울의 지연이다 — 자리를 옮기면 그 발성은 있던
       // 쪽에서 끝나고 다음 방울부터 새 쪽에 생긴다.
       // 가운데 근처(±0.2)에서는 직전 쪽을 유지해 좌우로 깜빡이지 않게 한다.
-      if(this.dualWandOn() && !this.cur && !windLock){
-        if(this.panVoice > 0.2) this.wandMir = 1;
-        else if(this.panVoice < -0.2) this.wandMir = -1;
+      // 평활한 panVoice 가 아니라 **이번 프레임에 잰 panRaw** 를 쓴다. 막대가 둘 다 서 있어
+      // 움직일 게 없으므로 쪽은 즉시 정해도 되고, 그래야 발성 첫 프레임부터 제 쪽에 걸린다
+      // (panVoice 는 프레임당 8% 씩만 따라가서 첫 발성에는 직전 쪽이 그대로 남는다).
+      // panFresh 가 false 면 갱신하지 않으므로 조용할 때는 직전 쪽을 유지한다.
+      if(this.dualWandOn() && !this.cur && !windLock && this.panFresh){
+        const p = this.panRaw * this.PAN_INVERT;
+        if(p > 0.2) this.wandMir = 1;
+        else if(p < -0.2) this.wandMir = -1;
       } else if(!this.dualWandOn()) this.wandMir = 1;   // 단방향은 언제나 기존 왼쪽 자리
       // ?diag=1 전용 — 네 조건을 각각 찍어 어디서 막히는지 드러낸다. 소리가 있을 때만, 150ms 간격.
       if(DIAG && this.rawRms > 0.004*MIC_GAIN && now - (this._diagT||0) > 150){
@@ -1724,12 +1729,13 @@ bgRGB(t, P){
     // 된다. 생성 지점은 언제나 이 고리 하나다.
     this.stepWandMotion(ax,ay,H,now,dt);
     this.stepWandHead(now,dt);
-    this.withWandMirror(ctx, ax, ()=>this.drawWand(ctx, ax, ay, H, now));
+    if(this.dualWandOn()) this.drawIdleWand(ctx, ay, W, H, now);
+    this.withWandMirror(ctx, ax, this.wandMir, ()=>this.drawWand(ctx, ax, ay, H, now));
     if(!this.cur){
       // 고리에 걸린 빈 막 — 새로 걸릴 때 서서히 차오른다
       const k = this.anchorBorn ? Math.min(1,(now-this.anchorBorn)/500) : 1;
       const e = 1-Math.pow(1-k,3);
-      this.withWandMirror(ctx, ax, ()=>this.drawWandFilm(ctx, ax, ay, now, e));
+      this.withWandMirror(ctx, ax, this.wandMir, ()=>this.drawWandFilm(ctx, ax, ay, now, e));
       ctx.save(); ctx.globalAlpha = .5*e; ctx.fillStyle='rgba(46,87,95,.8)';
       ctx.font = '600 12px ' + this.UIFONT; ctx.textAlign='center';
       ctx.fillText('음성 인식 대기', ax-4, ay+34*this.wandHeadScale+27);
@@ -1760,7 +1766,10 @@ bgRGB(t, P){
           // panK 가 0 이면 WIND_ORIGIN 그대로(화면 중앙) — 스테레오가 없을 때의 기존 동작이다.
           const ox = W*Math.max(0, Math.min(1, WIND_ORIGIN.x + this.panK*this.PAN_SPAN)), oy = H*WIND_ORIGIN.y;
           const dx = b.x - ox, dy = b.y - oy, dl = Math.hypot(dx, dy) || 1;
-          const v = wind*this.WIND_VMAX;
+          // 방울마다 속도를 조금씩 달리 준다. 전부 같은 속도로 나가면 한 덩어리가 통째로
+          // 평행 이동하는 걸로 보여 "확 퍼진다"가 안 된다. 흩어져야 퍼지는 걸로 읽힌다.
+          if(b.windVar == null) b.windVar = 0.7 + Math.random()*0.6;
+          const v = wind*this.WIND_VMAX*b.windVar;
           const k = Math.min(1, this.WIND_PUSH*dt/16);
           b.vx += ((dx/dl)*v - b.vx)*k;
           b.vy += ((dy/dl)*v - b.vy - v*0.25)*k;   // 아래로 처지지 않게 살짝 들어 올린다
@@ -1894,7 +1903,7 @@ bgRGB(t, P){
       }:null);
       ctx.restore();
     }
-    this.withWandMirror(ctx, ax, ()=>this.drawWand(ctx,ax,ay,H,now,true));
+    this.withWandMirror(ctx, ax, this.wandMir, ()=>this.drawWand(ctx,ax,ay,H,now,true));
     this.collide(now);
     this.bubbles = this.bubbles.filter(b=>!b.gone);
 
@@ -2767,11 +2776,36 @@ bgRGB(t, P){
   //   rightwardContext 가 글자마다 무조건 한 번 되뒤집는 프록시라, 반전이 하나 더 겹치면
   //   보정이 어긋난다. 막대 그리기(drawWand/drawWandFilm)에는 글자가 없어서 안전하지만,
   //   '음성 인식 대기' 안내문은 이 바깥에서 찍어야 한다.
-  withWandMirror(ctx, ax, fn){
-    if(this.wandMir > 0){ fn(); return; }
+  withWandMirror(ctx, ax, mir, fn){
+    if(mir > 0){ fn(); return; }
     ctx.save();
     ctx.translate(2*ax, 0); ctx.scale(-1, 1);
     try{ fn(); } finally{ ctx.restore(); }
+  }
+  // ── 반대쪽(비활성) 막대 — 양방향일 때 늘 세워둔다 ──
+  // 막대 하나를 옮겨 다니게 하면 그 이동이 전환 지연으로 보인다. 둘 다 서 있으면 움직이는
+  // 게 아예 없고 "방울이 어느 쪽에서 나오느냐"만 바뀐다. 그래서 쪽 결정을 조용한 틈까지
+  // 기다릴 필요도 없어져 한 방울 지연까지 사라진다.
+  // 비활성 막대는 기본 기울기로 서 있다(세기를 따라 눕지 않는다) — 눕는 건 지금 소리를
+  // 받고 있다는 표시라, 비활성이 같이 누우면 어느 쪽이 살아 있는지 알 수 없다.
+  // ⚠️ GL 막대는 프레임당 하나만 그려진다(_wandGLFrame 이 하나). 그래서 비활성은
+  //   _glCap 을 잠시 비워 2D 경로로 그린다.
+  drawIdleWand(ctx, ay, W, H, now){
+    const oMir = -this.wandMir;
+    const oax = W*(oMir > 0 ? this.WAND_SIDE : 1 - this.WAND_SIDE);
+    const sv = {cap:this._glCap, ang:this.wandAngle, hs:this.wandHeadScale, px:this.wandPivotX};
+    this._glCap = null; this.wandAngle = 0.24; this.wandHeadScale = 1;
+    this.wandPivotX = oax - (this.wandPivotY - ay)*Math.tan(this.wandAngle);
+    ctx.save(); ctx.globalAlpha = 0.42;
+    try{
+      this.withWandMirror(ctx, oax, oMir, ()=>{
+        this.drawWand(ctx, oax, ay, H, now);
+        this.drawWandFilm(ctx, oax, ay, now, 1);
+      });
+    } finally{
+      ctx.restore();
+      this._glCap = sv.cap; this.wandAngle = sv.ang; this.wandHeadScale = sv.hs; this.wandPivotX = sv.px;
+    }
   }
   centeredWandAnchor(W,now){
     if(this.cur){

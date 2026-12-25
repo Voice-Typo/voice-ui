@@ -156,7 +156,7 @@ export default class SoriJit extends React.Component {
     // 막대 자리. 기본 단방향(막대 하나) — 메뉴에서 양방향을 눌러야 둘이 선다.
     // 채널 수로 자동 판별하던 걸 뺐다: 노트북 내장 마이크도 모노를 복제해 2채널로 보고해서,
     // 단일 마이크인데 흐린 막대가 하나 더 서는 일이 실제로 있었다.
-    dualWand:false,
+    dualWand:false, prepping:false,
     endHold:320, sizeMul:1, vowelTol:0.6, meters:true, graph:true, useRecogWS:true, recogStatus:'off', freeze:false,
     bgMode:'off', bgDepth:0, bgShift:0.45, render3d:true, gl3dStatus:'loading',   // bgShift: 배경과 발화색의 파장 간격   // bgDepth: 배경 진하기 (0 아주 연하게 … 1 원색)
     srWarn:'', recogRefF0:null };   // srWarn: AudioContext 샘플레이트가 48000 이 아닐 때의 경고 / recogRefF0: 서버 캘리브레이션이 돌려준 기준 피치
@@ -580,7 +580,7 @@ export default class SoriJit extends React.Component {
       // 방울이 저절로 터지거나(기존) windLock 이 안 풀려 발성이 아예 막힌다(실측 사고).
       // 600ms 는 마이크·AudioContext 가 자리잡는 시간이다. 그 전에 재면 0 이 섞인다.
       // 재는 동안 누가 말하면 calibMax 가 튀는데, 그건 측정 쪽에서 거부한다(bad 판정).
-      this._autoCalN = 0; this.scheduleAutoCal(600);
+      this._autoCalN = 0; this.setState({prepping:true}); this.scheduleAutoCal(400);
     }catch(e){ this.setState({err:'마이크 권한이 필요합니다. 브라우저 설정에서 허용해 주세요.'}); }
   };
 
@@ -997,11 +997,23 @@ export default class SoriJit extends React.Component {
       // 부분대역 평탄도가 높으면(배음 봉우리 없는 잡음) 피치를 지우고 발성 여유(lastF0T)도 끊는다.
       // WS f0 덮어쓰기 뒤에 둬야 서버 쪽 가짜 f0 도 함께 막힌다.
       this.breathK += (this.breathiness() - this.breathK)*0.5;
-      const _breathNow = this.rawRms > 0.004*MIC_GAIN && this.breathK > _breathFlat;
+      // 평탄도 판정에 이력(히스테리시스)을 둔다. 약한 입김은 평탄도가 문턱 근처에서
+      // 출렁여, 단일 문턱이면 숨/발성 사이를 매 프레임 깜빡인다. 한 번 숨소리로 보면
+      // 더 낮은 값(0.7배)까지 숨소리로 유지한다.
+      const _flatNeed = this._wasBreath ? _breathFlat*0.7 : _breathFlat;
+      const _breathNow = this.rawRms > 0.004*MIC_GAIN && this.breathK > _flatNeed;
+      this._wasBreath = _breathNow;
+      this._breathFlag = _breathNow;   // 아래 breathy 가 같은 판정을 쓰게 한다(문턱을 두 번 따로 잡지 않는다)
       // ⚠️ "방금 음정이 있었다"(_tonalT)는 **숨소리가 아닌 프레임에서만** 기록한다.
       // 입김의 저역 웅웅거림은 자기상관에 가짜 주기를 만드는데, 그 가짜 피치로 기록하면
       // 부는 내내 _tonalT 가 갱신돼 입김 판정이 영영 서지 않는다(실측: 바람이 거의 안 먹음).
-      if(!_breathNow && pitch > 0) this._tonalT = now;
+      // 게다가 **한 프레임만 튀어도** 200ms 동안 입김이 막히고, 그 사이 발성으로 잡혀
+      // 회오리가 뜬다. 그래서 연속 3프레임(약 50ms) 이어질 때만 인정한다 — 진짜 모음은
+      // 수백 프레임 이어지므로 손해가 없고, 잡음에서 튄 한두 프레임은 걸러진다.
+      if(!_breathNow && pitch > 0){
+        this._tonalRun = (this._tonalRun||0)+1;
+        if(this._tonalRun >= 3) this._tonalT = now;
+      } else this._tonalRun = 0;
       if(_breathNow){
         pitch = -1;
         // 직전에 음정이 있었으면 발성 유예(lastF0T, 250ms)는 살려둔다. 빠른 "아아아아"는
@@ -1031,14 +1043,17 @@ export default class SoriJit extends React.Component {
         // 자동 측정은 소리가 들어온 순간 바로 포기한다. 끝까지 기다릴 이유가 없고,
         // 기다리면 그만큼 '측정 중' 상태가 길어진다. 잠시 뒤 다시 시도한다.
         if(bad && this._autoCal){
-          this.calibEnd = 0; this.setState({calibrating:false});
-          this.scheduleAutoCal(5000);
+          // 재는 동안 소리가 들어왔다 — 끝까지 기다릴 것 없이 바로 포기하고 다시 잰다.
+          this.calibEnd = 0;
+          const again = this.scheduleAutoCal(700);
+          this.setState({calibrating:false, prepping: again && this.state.prepping});
+          if(!again) console.warn('[calib] 계속 소리가 들어와 암소음 측정을 포기한다 — 기본 문턱으로 간다');
         } else if(now > this.calibEnd){
           const hi = .2*MIC_GAIN, lo = .03*MIC_GAIN;
           const t = Math.min(hi, Math.max(lo, this.calibMax*1.8+.02*MIC_GAIN));
           this.calibEnd = 0;
-          if(bad) { console.warn('[calib] 측정 중 큰 소리가 들어왔다(level', +this.calibMax.toFixed(3), ') — 문턱을 그대로 둔다'); this.setState({calibrating:false}); }
-          else { console.log('[calib] 암소음 문턱', +t.toFixed(3), this._autoCal ? '(자동)' : '(수동)'); this.setState({thresh:+t.toFixed(3), calibrating:false}); }
+          if(bad) { console.warn('[calib] 측정 중 큰 소리가 들어왔다(level', +this.calibMax.toFixed(3), ') — 문턱을 그대로 둔다'); this.setState({calibrating:false, prepping:false}); }
+          else { console.log('[calib] 암소음 문턱', +t.toFixed(3), this._autoCal ? '(자동)' : '(수동)'); this.setState({thresh:+t.toFixed(3), calibrating:false, prepping:false}); }
         }
       }
       // 타자·박수 등 피치 없는 잡음 차단 — f0 가 있어야 발성으로 인정(250ms 여유)
@@ -1053,7 +1068,7 @@ export default class SoriJit extends React.Component {
       // ⚠️ 이 블록은 반드시 voiced 판정보다 **위에** 있어야 한다 — 아래 windLock 이 voiced 를 막는다.
       // 암소음 측정 중 입력을 막는 건 **수동 버튼일 때만**이다. 그때는 "조용히 하세요"라고
       // 안내하므로 막는 게 맞지만, 자동 측정은 관람객이 모르니 막으면 첫 발성이 씹힌다.
-      const calBlock = this.state.calibrating && !this._autoCal;
+      const calBlock = this.state.calibrating && (this.state.prepping || !this._autoCal);
       // ⚠️ "직전에 음정이 없었을 것"이 반드시 들어가야 한다. 모음 꼬리는 숨이 섞여 평탄도가
       // 올라가는데 세기는 아직 크다 — 그러면 말하는 중에 입김으로 잡힌다. "아아아" 끊어 말하면
       // 음절 사이마다 걸려서 windLock 이 안 풀리고 발성이 통째로 막혔다(실측: 세기 94%,
@@ -1062,7 +1077,7 @@ export default class SoriJit extends React.Component {
       // 이건 박수 감지 때 겪은 것과 같은 구조다 — 입김은 조용함에서 솟아오르고, 모음 꼬리는
       // 이미 크던 소리가 잦아드는 것이다. 그 둘을 가르는 건 "방금 음정이 있었나"뿐이다.
       const tonalGap = now - (this._tonalT || -1e9) > this.BLOW_TONAL_GAP;
-      const breathy = !this.demo && !calBlock && pitch <= 0 && tonalGap && level > this.state.thresh*this.BLOW_GAIN && this.breathK > _breathFlat;
+      const breathy = !this.demo && !calBlock && pitch <= 0 && tonalGap && level > this.state.thresh*this.BLOW_GAIN && this._breathFlag;
       // 입김은 세기가 자연히 출렁여서, 한 프레임만 조건을 벗어나도 250ms 누적이 0 으로
       // 초기화되면 사실상 성립하지 않는다(실측: level 0.07~0.29 가 문턱 0.09 를 들락거림).
       // 120ms 유예를 둬 짧은 출렁임은 넘기고, 진짜로 멈췄을 때만 리셋한다.
@@ -1133,7 +1148,7 @@ export default class SoriJit extends React.Component {
           need_breathK:+_breathFlat.toFixed(3),
           ok_pitch: pitch <= 0,
           ok_level: level > this.state.thresh*this.BLOW_GAIN,
-          ok_breathK: this.breathK > _breathFlat,
+          ok_breathK: !!this._breathFlag,
           ok_tonalGap: tonalGap, wstr:+this.windStrength().toFixed(2), gustAt:this.WIND_GUST,
           heldMs: this._blowT0 ? Math.round(now - this._blowT0) : 0,
           blowing,
@@ -3260,7 +3275,7 @@ bgRGB(t, P){
   // 전시는 무인이라 한 번 실패하면 끝이므로 몇 번 더 시도한다 — 조용한 틈은 언젠가 온다.
   AUTO_CAL_TRIES = 4;
   scheduleAutoCal(delay){
-    if((this._autoCalN||0) >= this.AUTO_CAL_TRIES) return;
+    if((this._autoCalN||0) >= this.AUTO_CAL_TRIES) return false;
     clearTimeout(this._autoCalT);
     this._autoCalT = setTimeout(()=>{
       if(!this.state.running || this.state.calibrating) return;
@@ -3269,6 +3284,7 @@ bgRGB(t, P){
       this.calibMax = 0; this.calibEnd = performance.now()+1600;
       this.setState({calibrating:true});
     }, delay);
+    return true;
   }
 
   calibrateNoise = ()=>{
@@ -3288,7 +3304,7 @@ bgRGB(t, P){
     const bar = (v,c)=>`position:absolute;left:0;top:0;bottom:0;width:${Math.round(Math.min(1,v)*100)}%;background:${c}`;
     return {
       canvasRef: this.canvasRef, graphRef: this.graphRef, pitchGraphRef: this.pitchGraphRef,
-      notRunning: !s.running, start: this.start, startDemo: this.startDemo, errMsg: s.err,
+      notRunning: !s.running || s.prepping, prepping: s.prepping, start: this.start, startDemo: this.startDemo, errMsg: s.err,
       showMeters: s.meters && s.running,
       showGraph: s.graph,
       metersOn: s.meters, metersOff: !s.meters, graphOn: s.graph, graphOff: !s.graph,
@@ -3728,6 +3744,16 @@ bgRGB(t, P){
                       <circle cx="332" cy="72" r="6" fill="url(#sjBub)" stroke="#fff" strokeWidth="1.2" />
                     </g>
                   </svg>
+                  {v.prepping ? (
+                    <div style={{textAlign:"center"}}>
+                      <p style={{fontSize:"16px",fontWeight:"600",color:"var(--color-accent-700)",margin:"0 0 6px"}}>
+                        주변 소음을 재고 있습니다
+                      </p>
+                      <p style={{fontSize:"13.5px",color:"var(--color-neutral-600)",margin:"0",lineHeight:"1.6"}}>
+                        잠시만 조용히 해주세요 · 2초
+                      </p>
+                    </div>
+                  ) : (
                   <div style={{display:"flex",gap:"12px",justifyContent:"center"}}>
                     <button className="btn btn-primary" onClick={v.start} style={{fontSize:"15.5px",padding:"12px 28px"}}>
                       마이크 켜고 시작
@@ -3736,6 +3762,7 @@ bgRGB(t, P){
                       마이크 없이 데모 보기
                     </button>
                   </div>
+                  )}
                   {v.errMsg ? (
                     <>
                       <p style={{marginTop:"16px",fontSize:"13px",color:"var(--color-accent-2-700)"}}>

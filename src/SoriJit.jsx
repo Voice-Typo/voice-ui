@@ -110,6 +110,10 @@ function resolveMonoSrc() {
 }
 const MONO_SRC = resolveMonoSrc();
 
+// ?wandfreeze=1 — 방울을 만드는 중에는 막대를 그 자리에 얼려둔다. 기본은 꺼짐(미끄러지기).
+// 둘 중 어느 쪽이 나은지는 보고 정할 사안이라 한 세션에서 비교할 수 있게 쿼리로 뒀다.
+const WAND_FREEZE = new URLSearchParams(location.search).get('wandfreeze') === '1';
+
 // ?wind=1 — 입김을 "터뜨리기" 대신 "밀어내기"로. 기본 꺼짐.
 // 바람 세기(windK)에 비례해 방울을 원점 반대 방향으로 가속한다. 약하면 살짝 밀렸다
 // 부유 코드의 속도 추종이 되돌리고, 세면 flying 이 서서 벽 반사를 무시하고 화면 밖으로
@@ -1019,12 +1023,14 @@ export default class SoriJit extends React.Component {
       // 바람 방향(panK)과 따로 둔다. panK 는 입김 때만 잡히고 날아가는 동안 걸려 있어야 하지만,
       // 막대는 '사람이 어디 있나'라서 말소리로도 갱신돼야 한다.
       if(this.panFresh) this.panVoice += (this.panRaw*this.PAN_INVERT - this.panVoice)*0.08;
-      // 방울을 만드는 중에도 막대를 옮긴다 — 만들던 방울이 고리에 걸린 채 따라 미끄러진다.
-      // (얼려두면 그 발성은 제자리에 남고 다음 방울부터 옮겨가, 한 방울의 지연이 생긴다.
-      //  작가 판단: 미끄러지는 쪽이 낫다.)
-      // 단 발성 중에는 느리게 간다. 빠르면 '들고 가는' 게 아니라 '튀는' 걸로 보이고,
-      // 한 발성 안의 측정 흔들림이 그대로 좌우 떨림이 된다.
-      this.wandPan += (this.panVoice - this.wandPan)*Math.min(1, dt/(this.cur ? 260 : 100));
+      // 방울을 만드는 중에 막대를 어떻게 할지 — 아직 작가가 고르는 중이라 쿼리로 뺐다.
+      //  기본(미끄러지기): 만들던 방울이 고리에 걸린 채 따라 옮겨온다. 지연이 없다.
+      //  ?wandfreeze=1(얼리기): 그 발성은 제자리에 남고 다음 방울부터 옮겨간다. 한 방울 지연.
+      // 미끄러질 때 발성 중에는 느리게 간다(260 vs 100ms). 빠르면 '들고 가는' 게 아니라
+      // '튀는' 걸로 보이고, 한 발성 안의 측정 흔들림이 그대로 좌우 떨림이 된다.
+      if(!(WAND_FREEZE && this.cur)){
+        this.wandPan += (this.panVoice - this.wandPan)*Math.min(1, dt/(this.cur ? 260 : 100));
+      }
       // ?diag=1 전용 — 네 조건을 각각 찍어 어디서 막히는지 드러낸다. 소리가 있을 때만, 150ms 간격.
       if(DIAG && this.rawRms > 0.004 && now - (this._diagT||0) > 150){
         this._diagT = now;

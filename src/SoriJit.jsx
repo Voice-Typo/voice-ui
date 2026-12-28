@@ -1926,11 +1926,12 @@ bgRGB(t, P){
           // 방울마다 속도를 조금씩 달리 준다. 전부 같은 속도로 나가면 한 덩어리가 통째로
           // 평행 이동하는 걸로 보여 "확 퍼진다"가 안 된다. 흩어져야 퍼지는 걸로 읽힌다.
           if(b.windVar == null) b.windVar = 0.7 + Math.random()*0.6;
-          // 문턱 아래는 살랑임(soft), 위는 돌풍(gust). gust 를 제곱해 문턱을 넘는 순간이
-          // 완만하지 않고 "확" 하고 서게 만든다.
-          const soft = Math.min(wind, this.WIND_GUST)/this.WIND_GUST;
+          // 바람은 **두 상태**다 — 문턱 아래는 세기와 무관하게 한 가지 '살랑임',
+          // 위는 세기에 비례하는 '돌풍'. 아래 구간에서도 세기를 따라 속도를 올리면
+          // 약·중이 애매하게 이어져 분간이 안 된다(작가 판단: 약·중을 합칠 것).
+          // gust 를 제곱해 문턱을 넘는 순간이 완만하지 않고 "확" 하고 서게 만든다.
           const gust = Math.max(0, (wind - this.WIND_GUST)/(1 - this.WIND_GUST));
-          const v = (this.WIND_DRIFT*soft + (this.WIND_VMAX - this.WIND_DRIFT)*gust*gust)*b.windVar;
+          const v = (this.WIND_DRIFT + (this.WIND_VMAX - this.WIND_DRIFT)*gust*gust)*b.windVar;
           // 수렴 속도도 같이 간다 — 살랑일 땐 느리게 붙어 둥실거리고, 돌풍이면 즉각 선다.
           const push = this.WIND_PUSH_SOFT + (this.WIND_PUSH - this.WIND_PUSH_SOFT)*gust;
           const k = Math.min(1, push*dt/16);

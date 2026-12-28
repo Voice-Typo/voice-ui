@@ -568,6 +568,10 @@ export default class SoriJit extends React.Component {
             // 서버와 같은 10ms 홉 그리드의 로컬 rms. 애니메이션 프레임(~16.7ms)보다 자주 오므로
             // 가장 최근 값으로 덮어쓴다 — 평균하면 DIP_MS(48ms) 재타격 판정이 보는 골이 다시 뭉개진다.
             this._pcmRms = d.rms;
+            // 박수의 어택은 1~5ms 인데 화면 프레임은 16.7ms 간격이라, 가장 최근 값만
+            // 보면 피크가 프레임 사이로 빠져나간다. 10ms 블록의 **프레임 내 최대값**을
+            // 따로 모아두고 박수 판정에만 쓴다(모음·분절 판정은 기존 _pcmRms 그대로).
+            this._pcmPeak = Math.max(this._pcmPeak || 0, d.rms);
           }
         };
         // ── 인식에 쓸 채널 고르기 (?mono=) ──
@@ -912,6 +916,8 @@ export default class SoriJit extends React.Component {
   CLAP_RISE = 0.22;      // 한 프레임에 level 이 이만큼 솟으면 타격 후보
   CLAP_QUIET = 0.12;     // 직전 CLAP_LOOK_MS 구간이 이 아래로 조용했어야 한다
   CLAP_LOOK_MS = 220;    // 조용했는지 돌아보는 구간
+  CLAP_HOLD_MS = 90;     // 후보를 잡고 이만큼 기다렸다 확정한다. 박수인지 모음 시작인지는 그 사이에 갈린다
+  CLAP_DECAY = 0.45;     // 피크의 이 비율 아래로 떨어져야 박수다(솟았다 죽는 소리)
   CLAP_COOL_MS = 500;    // 연타로 연달아 발동하지 않게
   BLOW_TONAL_GAP = 200;  // 직전 음정이 이만큼 없었어야 입김으로 본다. 말하다 불면 이것 + BLOW_HOLD_MS 만큼 지나야 반응한다
   BLOW_HOLD_MS = 250;   // 이만큼 이어져야 입김(바람)으로 인정 (180→250, 전시장 잡음 대비 보수화)
@@ -1059,7 +1065,7 @@ export default class SoriJit extends React.Component {
       this.toneK += (this.lowBandRatio() - this.toneK)*0.5;
       // ⚠️ 임시 진단 로그 — 0.25 는 추측값. toneK 가 느슨한 기준(0.45) 아래로 내려갈 때 150ms 간격으로
       // 찍어 실제 휘파람/목소리 값을 모은 뒤 실측치로 교체할 것. 전시 끝나면 지울 것.
-      if(this.toneK < 0.45 && this.rawRms > 0.004*MIC_GAIN && now - (this._lastToneLogT||0) > 150){
+      if(DIAG && this.toneK < 0.45 && this.rawRms > 0.004*MIC_GAIN && now - (this._lastToneLogT||0) > 150){
         this._lastToneLogT = now;
         console.log('[tone]', { toneK:+this.toneK.toFixed(3), rawRms:+this.rawRms.toFixed(4) });
       }
@@ -1115,24 +1121,48 @@ export default class SoriJit extends React.Component {
       //     '날려 보내기'라 효과가 다르다 — 제스처 하나에 효과 하나가 유지된다.
       // 오판하면 화면이 통째로 비므로 기본은 꺼둔다. 후보가 잡힐 때마다 통과/탈락을 전부
       // 찍어서(잡음과 얼마나 갈리는지) 보고 켤지 정한다.
-      const _clapRise = level - (this._lvlPrev || 0);
-      this._lvlPrev = level;
-      (this._lvlHist || (this._lvlHist = [])).push({t:now, l:level});
+      // 프레임 내 최대 세기 — 박수 어택이 프레임 사이로 빠지지 않게 워크릿 10ms 블록의
+      // 최대값을 쓴다. 워크릿이 없으면 평소 값으로 대체한다.
+      const _peakRms = (this._pcmPeak != null) ? this._pcmPeak : this.rawRms;
+      this._pcmPeak = 0;
+      const _peakLvl = Math.min(1, _peakRms*9*this.state.sens);
+      const _clapRise = _peakLvl - (this._lvlPrev || 0);
+      this._lvlPrev = _peakLvl;
+      (this._lvlHist || (this._lvlHist = [])).push({t:now, l:_peakLvl});
       while(this._lvlHist.length && now - this._lvlHist[0].t > 600) this._lvlHist.shift();
-      if(CLAP_ON && _clapRise > this.CLAP_RISE && now - (this._clapT||0) > this.CLAP_COOL_MS){
-        let prevMax = 0;
-        for(const h of this._lvlHist){
-          const age = now - h.t;
-          if(age >= 40 && age <= this.CLAP_LOOK_MS) prevMax = Math.max(prevMax, h.l);
+      if(CLAP_ON){
+        // ⚠️ 세기 곡선만으로는 박수와 **큰 모음의 시작**을 못 가른다 — 둘 다 조용하다가 확
+        // 솟는다. 가르는 건 그 **다음**이다: 박수는 솟았다 죽고, 모음은 솟아서 음정이 붙고
+        // 이어진다. 그래서 후보를 잡은 뒤 CLAP_HOLD_MS 를 기다렸다가 확정한다.
+        //  - 그 사이 음정이 붙었으면(_tonalT 가 후보 시각 이후) 모음이다 → 취소
+        //  - 세기가 피크의 CLAP_DECAY 아래로 안 떨어졌으면 이어지는 소리다 → 취소
+        if(this._clapPend && now - this._clapPend.t >= this.CLAP_HOLD_MS){
+          const c = this._clapPend; this._clapPend = null;
+          const tonal = (this._tonalT || -1e9) > c.t;          // 후보 이후 음정이 붙었나
+          const decayed = _peakLvl < c.peak*this.CLAP_DECAY;   // 솟았다 죽었나
+          const ok = !tonal && decayed;
+          const alive = this.bubbles.filter(b=>!b.dead).length;
+          console.log(ok ? '[clap]' : '[clap?]', {why: ok ? 'ok' : (tonal ? '음정이붙음(모음시작)' : '안죽음(지속음)'),
+            rise:+c.rise.toFixed(3), prevMax:+c.prevMax.toFixed(3), peak:+c.peak.toFixed(3),
+            after:+_peakLvl.toFixed(3), needBelow:+(c.peak*this.CLAP_DECAY).toFixed(3),
+            breathK:+this.breathK.toFixed(2), alive, popped: ok ? alive : 0});
+          if(ok){
+            this._clapT = now;
+            this.bubbles.forEach(b=>{ if(!b.dead) this.killBubble(b, now); });
+          }
         }
-        const quietOK = prevMax < this.CLAP_QUIET;
-        const ok = quietOK && tonalGap && !calBlock;
-        const alive = this.bubbles.filter(b=>!b.dead).length;
-        console.log(ok ? '[clap]' : '[clap?]', {rise:+_clapRise.toFixed(3), prevMax:+prevMax.toFixed(3),
-          quietOK, tonalGap, level:+level.toFixed(3), breathK:+this.breathK.toFixed(2), alive, popped: ok ? alive : 0});
-        if(ok){
-          this._clapT = now;
-          this.bubbles.forEach(b=>{ if(!b.dead) this.killBubble(b, now); });
+        if(!this._clapPend && _clapRise > this.CLAP_RISE && now - (this._clapT||0) > this.CLAP_COOL_MS){
+          let prevMax = 0;
+          for(const h of this._lvlHist){
+            const age = now - h.t;
+            if(age >= 40 && age <= this.CLAP_LOOK_MS) prevMax = Math.max(prevMax, h.l);
+          }
+          if(prevMax < this.CLAP_QUIET && tonalGap && !calBlock){
+            this._clapPend = {t:now, rise:_clapRise, prevMax, peak:_peakLvl};
+          } else {
+            console.log('[clap?]', {why: !tonalGap ? '직전에음정있었음' : '직전이안조용함',
+              rise:+_clapRise.toFixed(3), prevMax:+prevMax.toFixed(3), needBelow:this.CLAP_QUIET});
+          }
         }
       }
       const breathy = !this.demo && !calBlock && pitch <= 0 && tonalGap && level > this.state.thresh*this.BLOW_GAIN && this._breathFlag;

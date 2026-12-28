@@ -180,7 +180,7 @@ export default class SoriJit extends React.Component {
     // 막대 자리. 기본 단방향(막대 하나) — 메뉴에서 양방향을 눌러야 둘이 선다.
     // 채널 수로 자동 판별하던 걸 뺐다: 노트북 내장 마이크도 모노를 복제해 2채널로 보고해서,
     // 단일 마이크인데 흐린 막대가 하나 더 서는 일이 실제로 있었다.
-    dualWand:DUAL_WAND, prepping:false,
+    dualWand:DUAL_WAND, prepping:false, clapOn:CLAP_ON,
     endHold:320, sizeMul:1, vowelTol:0.6, meters:true, graph:true, useRecogWS:true, recogStatus:'off', freeze:false,
     bgMode:'off', bgDepth:0, bgShift:0.45, render3d:true, gl3dStatus:'loading',   // bgShift: 배경과 발화색의 파장 간격   // bgDepth: 배경 진하기 (0 아주 연하게 … 1 원색)
     srWarn:'', recogRefF0:null };   // srWarn: AudioContext 샘플레이트가 48000 이 아닐 때의 경고 / recogRefF0: 서버 캘리브레이션이 돌려준 기준 피치
@@ -574,7 +574,7 @@ export default class SoriJit extends React.Component {
             // 보면 피크가 프레임 사이로 빠져나간다. 10ms 블록의 **프레임 내 최대값**을
             // 따로 모아두고 박수 판정에만 쓴다(모음·분절 판정은 기존 _pcmRms 그대로).
             this._pcmPeak = Math.max(this._pcmPeak || 0, d.rms);
-            if(CLAP_ON) this.clapBlock(d.rms);
+            if(this.state.clapOn) this.clapBlock(d.rms);
           }
         };
         // ── 인식에 쓸 채널 고르기 (?mono=) ──
@@ -1166,7 +1166,7 @@ export default class SoriJit extends React.Component {
       // 후보 확정 — 잡는 건 clapBlock(10ms 격자)이 하고, 여기서는 90ms 뒤에 가른다.
       // 박수와 '큰 모음의 시작'은 솟는 모양이 같다. 다른 건 그 **다음**이다 —
       // 박수는 솟았다 죽고, 모음은 솟아서 음정이 붙고 이어진다.
-      if(CLAP_ON && this._clapPend && now - this._clapPend.t >= this.CLAP_HOLD_MS){
+      if(this.state.clapOn && this._clapPend && now - this._clapPend.t >= this.CLAP_HOLD_MS){
         const c = this._clapPend; this._clapPend = null;
         const tonal = (this._tonalT || -1e9) > c.t;             // 후보 이후 음정이 붙었나
         const decayed = _peakRms < c.peak*this.CLAP_DECAY;      // 솟았다 죽었나
@@ -3462,6 +3462,9 @@ bgRGB(t, P){
       setR3d: ()=>{ if(this.gl3d) this.setState({render3d:true}); },
       setR2d: ()=>this.setState({render3d:false}),
       recogWSOn: s.useRecogWS, recogWSOff: !s.useRecogWS,
+      clapOn: !!s.clapOn,
+      setClapOn: ()=>this.setState({clapOn:true}),
+      setClapOff: ()=>this.setState({clapOn:false}),
       wandDualOn: !!s.dualWand,
       wandModeLabel: !s.dualWand ? '단방향'
                    : (this.micCh >= 2 ? '양방향' : '양방향 (마이크 1채널 — 꺼짐)'),
@@ -3566,6 +3569,27 @@ bgRGB(t, P){
                           {v.srWarnMsg}
                         </span>
                       ) : null}
+                    </div>
+                    <div style={{display:"flex",flexDirection:"column",gap:"6px"}}>
+                      <span style={{display:"flex",justifyContent:"space-between"}}>
+                        <span style={{color:"var(--color-neutral-600)",fontWeight:"500"}}>
+                          박수로 터뜨리기
+                        </span>
+                        <span style={{fontSize:"11.5px",fontWeight:"600",color: v.clapOn ? "var(--color-accent-700)" : "var(--color-neutral-500)"}}>
+                          {v.clapOn ? '켜짐' : '꺼짐'}
+                        </span>
+                      </span>
+                      <div style={{display:"flex",gap:"6px"}}>
+                        <button className={!v.clapOn ? "btn btn-primary" : "btn btn-secondary"} onClick={v.setClapOff} style={{flex:"1",padding:"6px 0",fontSize:"12.5px"}}>
+                          끔
+                        </button>
+                        <button className={v.clapOn ? "btn btn-primary" : "btn btn-secondary"} onClick={v.setClapOn} style={{flex:"1",padding:"6px 0",fontSize:"12.5px"}}>
+                          켬
+                        </button>
+                      </div>
+                      <span style={{fontSize:"11.5px",color:"var(--color-neutral-500)",lineHeight:"1.5"}}>
+                        박수를 치면 떠 있는 방울이 모두 터집니다. ⚠️ 문을 세게 닫거나 책상을 세게 치는 소리도 같이 잡힙니다 — 박수와 물리적으로 같은 사건(조용하다가 쾅, 음정 없음, 빨리 죽음)이라 소리만으로는 못 가릅니다. 마이크를 관람객이 건드릴 수 있는 표면에 두지 마세요(충격이 표면을 타고 직접 전달됩니다).
+                      </span>
                     </div>
                     <div style={{display:"flex",flexDirection:"column",gap:"6px"}}>
                       <span style={{display:"flex",justifyContent:"space-between"}}>

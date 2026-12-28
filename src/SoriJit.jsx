@@ -123,6 +123,8 @@ function resolveNum(key, lo, hi) {
 const WIND_DRIFT_Q = resolveNum('drift', 0, 20);
 const WIND_GUST_Q  = resolveNum('gust', 0.05, 0.95);
 const WIND_VMAX_Q  = resolveNum('vmax', 4, 160);
+const CLAP_RISE_Q  = resolveNum('claprise', 0.005, 1);
+const CLAP_QUIET_Q = resolveNum('clapquiet', 0.001, 1);
 
 // ?mono=mix|L|R|loud — 인식(서버)에 보낼 채널. 기본 mix = (L+R)/2, 기존 동작 그대로.
 // 바이노럴 마이크에서는 다운믹스가 포먼트를 흐릴 수 있어 단일 채널이 나을 수 있다 —
@@ -572,6 +574,7 @@ export default class SoriJit extends React.Component {
             // 보면 피크가 프레임 사이로 빠져나간다. 10ms 블록의 **프레임 내 최대값**을
             // 따로 모아두고 박수 판정에만 쓴다(모음·분절 판정은 기존 _pcmRms 그대로).
             this._pcmPeak = Math.max(this._pcmPeak || 0, d.rms);
+            if(CLAP_ON) this.clapBlock(d.rms);
           }
         };
         // ── 인식에 쓸 채널 고르기 (?mono=) ──
@@ -857,6 +860,33 @@ export default class SoriJit extends React.Component {
     this.panFresh = true;
   }
 
+  // 워크릿 10ms 블록마다 호출 — 타격 후보를 여기서 잡는다(?clap=1 일 때만).
+  // 확정은 여기서 하지 않는다. 박수와 '큰 모음의 시작'은 솟는 모양이 같아서, 90ms 뒤에
+  // 음정이 붙었는지·죽었는지를 봐야 갈린다(아래 루프의 _clapPend 처리).
+  clapBlock(rms){
+    const now = performance.now();
+    const h = this._rmsHist || (this._rmsHist = []);
+    h.push({t:now, r:rms});
+    while(h.length && now - h[0].t > 400) h.shift();
+    const rise = rms - (this._rmsPrev || 0);
+    this._rmsPrev = rms;
+    if(rise < this.CLAP_WATCH) return;
+    let prevMax = 0;
+    for(const e of h){ const age = now - e.t; if(age >= 30 && age <= this.CLAP_LOOK_MS) prevMax = Math.max(prevMax, e.r); }
+    // 문턱에 못 미쳐도 한 번은 찍는다 — 실제 박수가 몇으로 들어오는지 봐야 문턱을 놓는다.
+    if(now - (this._hitLogT||0) > 120){
+      this._hitLogT = now;
+      console.log('[hit]', {rms:+rms.toFixed(4), rise:+rise.toFixed(4), prevMax:+prevMax.toFixed(4),
+        needRise:this.CLAP_RMS_RISE, needQuiet:this.CLAP_RMS_QUIET,
+        riseOK:rise >= this.CLAP_RMS_RISE, quietOK:prevMax < this.CLAP_RMS_QUIET});
+    }
+    if(this._clapPend) return;
+    if(now - (this._tonalT || -1e9) <= this.BLOW_TONAL_GAP) return;   // 말하던 꼬리는 제외
+    if(rise >= this.CLAP_RMS_RISE && prevMax < this.CLAP_RMS_QUIET && now - (this._clapT||0) > this.CLAP_COOL_MS){
+      this._clapPend = {t:now, rise, prevMax, peak:rms};
+    }
+  }
+
   // ?mono=loud 전용 — 서버로 보낼 채널을 큰 쪽으로 바꾼다.
   // ⚠️ 발성 중에는 절대 바꾸지 않는다. 모음 한가운데서 채널이 바뀌면 포먼트가 통째로 튀어
   // 분절·오인식을 만든다. 또 1.4배(약 3dB) 이상 확실히 클 때만 바꿔, 가운데에 섰을 때
@@ -912,9 +942,17 @@ export default class SoriJit extends React.Component {
   WIND_LIFT = 0.35;     // 날릴 때 위로 들어올리는 정도(속도 대비). 0 이면 순수 방사형
   WIND_FLY  = 0.55;     // 이보다 세면 벽 반사를 무시하고 화면 밖으로 날아간다.
                         // WIND_GUST 보다 위에 둔다 — 중간 세기는 밀리기만 하고 나가지 않는다
-  // 박수 — 조용함에서 한 프레임에 솟아오르는 것. 자세한 근거는 감지부 주석 참조.
-  CLAP_RISE = 0.22;      // 한 프레임에 level 이 이만큼 솟으면 타격 후보
-  CLAP_QUIET = 0.12;     // 직전 CLAP_LOOK_MS 구간이 이 아래로 조용했어야 한다
+  // ── 박수(타격) 감지 ──
+  // ⚠️ 두 번 틀린 자리다. 반드시 **rawRms** 를, 그리고 **10ms 블록 격자**에서 볼 것.
+  //  ① level = min(1, rawRms*9*sens) 는 천장이 있다. 실측 마이크는 말소리가 이미 level 1.0
+  //     이라 박수가 더 커도 "솟았다"가 0 으로 측정된다(2026-12-28 실패). rawRms 는 포화 없음.
+  //  ② 박수 어택은 1~5ms 인데 화면 프레임은 16.7ms 간격이라 피크가 통째로 빠져나간다.
+  //     워크릿이 10ms 블록 rms 를 보내주므로 거기서 본다(clapBlock).
+  // 스펙트럼으로 가는 길도 한때 적었으나 틀렸다 — 분석기 창이 4096(≈85ms)이라 5ms 타격은
+  // 오히려 뭉개진다. 짧은 사건에는 시간 분해능이 먼저다.
+  CLAP_WATCH = 0.03;     // 이만큼만 솟아도 [hit] 로그는 남긴다 (문턱을 실측으로 맞추기 위한 것)
+  CLAP_RMS_RISE  = (CLAP_RISE_Q  != null) ? CLAP_RISE_Q  : 0.10;  // 10ms 사이 rawRms 상승 문턱
+  CLAP_RMS_QUIET = (CLAP_QUIET_Q != null) ? CLAP_QUIET_Q : 0.06;  // 직전 구간 rawRms 최대
   CLAP_LOOK_MS = 220;    // 조용했는지 돌아보는 구간
   CLAP_HOLD_MS = 90;     // 후보를 잡고 이만큼 기다렸다 확정한다. 박수인지 모음 시작인지는 그 사이에 갈린다
   CLAP_DECAY = 0.45;     // 피크의 이 비율 아래로 떨어져야 박수다(솟았다 죽는 소리)
@@ -1121,48 +1159,26 @@ export default class SoriJit extends React.Component {
       //     '날려 보내기'라 효과가 다르다 — 제스처 하나에 효과 하나가 유지된다.
       // 오판하면 화면이 통째로 비므로 기본은 꺼둔다. 후보가 잡힐 때마다 통과/탈락을 전부
       // 찍어서(잡음과 얼마나 갈리는지) 보고 켤지 정한다.
-      // 프레임 내 최대 세기 — 박수 어택이 프레임 사이로 빠지지 않게 워크릿 10ms 블록의
-      // 최대값을 쓴다. 워크릿이 없으면 평소 값으로 대체한다.
+      // 프레임 내 최대 rms — 확정 단계에서 "솟았다 죽었나"를 볼 때 쓴다. 가장 최근 값만
+      // 보면 10ms 블록 중 하나가 통째로 빠져 잘못 '죽었다'고 볼 수 있다.
       const _peakRms = (this._pcmPeak != null) ? this._pcmPeak : this.rawRms;
       this._pcmPeak = 0;
-      const _peakLvl = Math.min(1, _peakRms*9*this.state.sens);
-      const _clapRise = _peakLvl - (this._lvlPrev || 0);
-      this._lvlPrev = _peakLvl;
-      (this._lvlHist || (this._lvlHist = [])).push({t:now, l:_peakLvl});
-      while(this._lvlHist.length && now - this._lvlHist[0].t > 600) this._lvlHist.shift();
-      if(CLAP_ON){
-        // ⚠️ 세기 곡선만으로는 박수와 **큰 모음의 시작**을 못 가른다 — 둘 다 조용하다가 확
-        // 솟는다. 가르는 건 그 **다음**이다: 박수는 솟았다 죽고, 모음은 솟아서 음정이 붙고
-        // 이어진다. 그래서 후보를 잡은 뒤 CLAP_HOLD_MS 를 기다렸다가 확정한다.
-        //  - 그 사이 음정이 붙었으면(_tonalT 가 후보 시각 이후) 모음이다 → 취소
-        //  - 세기가 피크의 CLAP_DECAY 아래로 안 떨어졌으면 이어지는 소리다 → 취소
-        if(this._clapPend && now - this._clapPend.t >= this.CLAP_HOLD_MS){
-          const c = this._clapPend; this._clapPend = null;
-          const tonal = (this._tonalT || -1e9) > c.t;          // 후보 이후 음정이 붙었나
-          const decayed = _peakLvl < c.peak*this.CLAP_DECAY;   // 솟았다 죽었나
-          const ok = !tonal && decayed;
-          const alive = this.bubbles.filter(b=>!b.dead).length;
-          console.log(ok ? '[clap]' : '[clap?]', {why: ok ? 'ok' : (tonal ? '음정이붙음(모음시작)' : '안죽음(지속음)'),
-            rise:+c.rise.toFixed(3), prevMax:+c.prevMax.toFixed(3), peak:+c.peak.toFixed(3),
-            after:+_peakLvl.toFixed(3), needBelow:+(c.peak*this.CLAP_DECAY).toFixed(3),
-            breathK:+this.breathK.toFixed(2), alive, popped: ok ? alive : 0});
-          if(ok){
-            this._clapT = now;
-            this.bubbles.forEach(b=>{ if(!b.dead) this.killBubble(b, now); });
-          }
-        }
-        if(!this._clapPend && _clapRise > this.CLAP_RISE && now - (this._clapT||0) > this.CLAP_COOL_MS){
-          let prevMax = 0;
-          for(const h of this._lvlHist){
-            const age = now - h.t;
-            if(age >= 40 && age <= this.CLAP_LOOK_MS) prevMax = Math.max(prevMax, h.l);
-          }
-          if(prevMax < this.CLAP_QUIET && tonalGap && !calBlock){
-            this._clapPend = {t:now, rise:_clapRise, prevMax, peak:_peakLvl};
-          } else {
-            console.log('[clap?]', {why: !tonalGap ? '직전에음정있었음' : '직전이안조용함',
-              rise:+_clapRise.toFixed(3), prevMax:+prevMax.toFixed(3), needBelow:this.CLAP_QUIET});
-          }
+      // 후보 확정 — 잡는 건 clapBlock(10ms 격자)이 하고, 여기서는 90ms 뒤에 가른다.
+      // 박수와 '큰 모음의 시작'은 솟는 모양이 같다. 다른 건 그 **다음**이다 —
+      // 박수는 솟았다 죽고, 모음은 솟아서 음정이 붙고 이어진다.
+      if(CLAP_ON && this._clapPend && now - this._clapPend.t >= this.CLAP_HOLD_MS){
+        const c = this._clapPend; this._clapPend = null;
+        const tonal = (this._tonalT || -1e9) > c.t;             // 후보 이후 음정이 붙었나
+        const decayed = _peakRms < c.peak*this.CLAP_DECAY;      // 솟았다 죽었나
+        const ok = !tonal && decayed && !calBlock;
+        const alive = this.bubbles.filter(b=>!b.dead).length;
+        console.log(ok ? '[clap]' : '[clap?]', {why: ok ? 'ok' : (tonal ? '음정이붙음(모음시작)' : '안죽음(지속음)'),
+          rise:+c.rise.toFixed(4), prevMax:+c.prevMax.toFixed(4), peak:+c.peak.toFixed(4),
+          after:+_peakRms.toFixed(4), needBelow:+(c.peak*this.CLAP_DECAY).toFixed(4),
+          alive, popped: ok ? alive : 0});
+        if(ok){
+          this._clapT = now;
+          this.bubbles.forEach(b=>{ if(!b.dead) this.killBubble(b, now); });
         }
       }
       const breathy = !this.demo && !calBlock && pitch <= 0 && tonalGap && level > this.state.thresh*this.BLOW_GAIN && this._breathFlag;

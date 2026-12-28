@@ -109,6 +109,21 @@ const DUAL_WAND = new URLSearchParams(location.search).get('dual') === '1';
 // ?clap=1 — 박수로 방울 터뜨리기. 기본 꺼짐(오감지하면 화면이 통째로 비워져 위험이 크다).
 const CLAP_ON = new URLSearchParams(location.search).get('clap') === '1';
 
+// 바람 느낌을 현장에서 직접 돌려가며 찾기 위한 노브 셋. 재배포 없이 숫자만 바꾸면 된다.
+//   ?drift= 약하게 불 때 밀리는 정도 (작을수록 살랑)
+//   ?gust=  "확" 하는 문턱 (낮추면 쉬운 돌풍)
+//   ?vmax=  돌풍 최대 속도
+// 마음에 드는 값을 찾으면 그 숫자를 상수에 박을 것 — 쿼리는 임시 도구다.
+function resolveNum(key, lo, hi) {
+  const v = new URLSearchParams(location.search).get(key);
+  if (v == null || v === '') return null;
+  const n = parseFloat(v);
+  return (Number.isFinite(n) && n >= lo && n <= hi) ? n : null;
+}
+const WIND_DRIFT_Q = resolveNum('drift', 0, 20);
+const WIND_GUST_Q  = resolveNum('gust', 0.05, 0.95);
+const WIND_VMAX_Q  = resolveNum('vmax', 4, 160);
+
 // ?mono=mix|L|R|loud — 인식(서버)에 보낼 채널. 기본 mix = (L+R)/2, 기존 동작 그대로.
 // 바이노럴 마이크에서는 다운믹스가 포먼트를 흐릴 수 있어 단일 채널이 나을 수 있다 —
 // 자세한 근거는 아래 pcmNode 연결부 주석 참조. loud 는 큰 쪽을 자동으로 고른다.
@@ -885,9 +900,9 @@ export default class SoriJit extends React.Component {
   // 3~5프레임에 목표 속도에 닿아 더 그렇다. 그래서 문턱(WIND_GUST) 아래는 느리게 수렴하는
   // 낮은 속도(살랑임), 위는 빠르게 수렴하는 높은 속도(돌풍)로 갈랐다.
   // 실측 세기: 약 0.14 / 중 0.40 / 강 0.72 / 최대 1.00
-  WIND_GUST  = 0.45;    // 이 세기를 넘으면 돌풍 구간. "확" 하는 순간이 여기다
-  WIND_DRIFT = 2;       // 문턱 아래 최대 속도 px/프레임. 작아야 밀리는 느낌이 난다
-  WIND_VMAX  = 48;      // 돌풍 최대 속도 px/프레임 (세기 1.0)
+  WIND_GUST  = (WIND_GUST_Q != null) ? WIND_GUST_Q : 0.45;    // 이 세기를 넘으면 돌풍 구간. "확" 하는 순간이 여기다
+  WIND_DRIFT = (WIND_DRIFT_Q != null) ? WIND_DRIFT_Q : 1.2;   // 문턱 아래 최대 속도 px/프레임. 작아야 밀리는 느낌이 난다
+  WIND_VMAX  = (WIND_VMAX_Q != null) ? WIND_VMAX_Q : 48;      // 돌풍 최대 속도 px/프레임 (세기 1.0)
   WIND_PUSH_SOFT = 0.04; // 살랑일 때 목표 속도로 수렴하는 속도 (τ≈400ms, 둥실둥실)
   WIND_PUSH = 0.30;     // 돌풍일 때 수렴 속도 (즉각적)
   WIND_LIFT = 0.35;     // 날릴 때 위로 들어올리는 정도(속도 대비). 0 이면 순수 방사형

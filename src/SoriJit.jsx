@@ -102,6 +102,13 @@ function resolveMicGain() {
 }
 const MIC_GAIN = resolveMicGain();
 
+// ?dual=1 — 열 때부터 양방향(막대 둘). 메뉴에서 누르는 것과 같은 상태로 시작한다 —
+// 현장에서 매번 메뉴를 열지 않고 링크로 미리 정해두기 위한 것이다. 기본은 단방향.
+const DUAL_WAND = new URLSearchParams(location.search).get('dual') === '1';
+
+// ?clap=1 — 박수로 방울 터뜨리기. 기본 꺼짐(오감지하면 화면이 통째로 비워져 위험이 크다).
+const CLAP_ON = new URLSearchParams(location.search).get('clap') === '1';
+
 // ?mono=mix|L|R|loud — 인식(서버)에 보낼 채널. 기본 mix = (L+R)/2, 기존 동작 그대로.
 // 바이노럴 마이크에서는 다운믹스가 포먼트를 흐릴 수 있어 단일 채널이 나을 수 있다 —
 // 자세한 근거는 아래 pcmNode 연결부 주석 참조. loud 는 큰 쪽을 자동으로 고른다.
@@ -156,7 +163,7 @@ export default class SoriJit extends React.Component {
     // 막대 자리. 기본 단방향(막대 하나) — 메뉴에서 양방향을 눌러야 둘이 선다.
     // 채널 수로 자동 판별하던 걸 뺐다: 노트북 내장 마이크도 모노를 복제해 2채널로 보고해서,
     // 단일 마이크인데 흐린 막대가 하나 더 서는 일이 실제로 있었다.
-    dualWand:false, prepping:false,
+    dualWand:DUAL_WAND, prepping:false,
     endHold:320, sizeMul:1, vowelTol:0.6, meters:true, graph:true, useRecogWS:true, recogStatus:'off', freeze:false,
     bgMode:'off', bgDepth:0, bgShift:0.45, render3d:true, gl3dStatus:'loading',   // bgShift: 배경과 발화색의 파장 간격   // bgDepth: 배경 진하기 (0 아주 연하게 … 1 원색)
     srWarn:'', recogRefF0:null };   // srWarn: AudioContext 샘플레이트가 48000 이 아닐 때의 경고 / recogRefF0: 서버 캘리브레이션이 돌려준 기준 피치
@@ -879,13 +886,18 @@ export default class SoriJit extends React.Component {
   // 낮은 속도(살랑임), 위는 빠르게 수렴하는 높은 속도(돌풍)로 갈랐다.
   // 실측 세기: 약 0.14 / 중 0.40 / 강 0.72 / 최대 1.00
   WIND_GUST  = 0.45;    // 이 세기를 넘으면 돌풍 구간. "확" 하는 순간이 여기다
-  WIND_DRIFT = 3;       // 문턱 아래 최대 속도 px/프레임. 작아야 밀리는 느낌이 난다
-  WIND_VMAX  = 34;      // 돌풍 최대 속도 px/프레임 (세기 1.0)
+  WIND_DRIFT = 2;       // 문턱 아래 최대 속도 px/프레임. 작아야 밀리는 느낌이 난다
+  WIND_VMAX  = 48;      // 돌풍 최대 속도 px/프레임 (세기 1.0)
   WIND_PUSH_SOFT = 0.04; // 살랑일 때 목표 속도로 수렴하는 속도 (τ≈400ms, 둥실둥실)
   WIND_PUSH = 0.30;     // 돌풍일 때 수렴 속도 (즉각적)
   WIND_LIFT = 0.35;     // 날릴 때 위로 들어올리는 정도(속도 대비). 0 이면 순수 방사형
   WIND_FLY  = 0.55;     // 이보다 세면 벽 반사를 무시하고 화면 밖으로 날아간다.
                         // WIND_GUST 보다 위에 둔다 — 중간 세기는 밀리기만 하고 나가지 않는다
+  // 박수 — 조용함에서 한 프레임에 솟아오르는 것. 자세한 근거는 감지부 주석 참조.
+  CLAP_RISE = 0.22;      // 한 프레임에 level 이 이만큼 솟으면 타격 후보
+  CLAP_QUIET = 0.12;     // 직전 CLAP_LOOK_MS 구간이 이 아래로 조용했어야 한다
+  CLAP_LOOK_MS = 220;    // 조용했는지 돌아보는 구간
+  CLAP_COOL_MS = 500;    // 연타로 연달아 발동하지 않게
   BLOW_TONAL_GAP = 200;  // 직전 음정이 이만큼 없었어야 입김으로 본다. 말하다 불면 이것 + BLOW_HOLD_MS 만큼 지나야 반응한다
   BLOW_HOLD_MS = 250;   // 이만큼 이어져야 입김(바람)으로 인정 (180→250, 전시장 잡음 대비 보수화)
   BLOW_GAIN = 1.15;      // 발성 문턱(thresh)의 몇 배 이상이어야 하나.
@@ -1077,6 +1089,37 @@ export default class SoriJit extends React.Component {
       // 이건 박수 감지 때 겪은 것과 같은 구조다 — 입김은 조용함에서 솟아오르고, 모음 꼬리는
       // 이미 크던 소리가 잦아드는 것이다. 그 둘을 가르는 건 "방금 음정이 있었나"뿐이다.
       const tonalGap = now - (this._tonalT || -1e9) > this.BLOW_TONAL_GAP;
+      // ── 박수 감지 (?clap=1, 기본 꺼짐) ──
+      // 2026-10 에 넣었다 뺀 적이 있다. 뺀 이유 둘이 지금은 모두 해소됐다:
+      //  ① 모음 꼬리를 박수로 오인해 방울이 생기자마자 터졌다. 꼬리는 숨이 섞여 피치가 없고,
+      //     level = rawRms*9*sens 라 sens 1.2 에서 약 10.8배이므로 rawRms 가 프레임 간
+      //     0.017 만 출렁여도 상승 문턱을 넘는다. pitch<=0 를 더해도 못 막는다(꼬리엔 이미
+      //     피치가 없다). 진짜 구분점은 **"박수는 조용함에서 솟아오르고 모음 꼬리는 이미
+      //     크던 소리가 잦아드는 것"** 이다 — 직전 구간의 최대값(prevMax)을 보면 갈린다.
+      //  ② 그때는 바람도 방울을 '터뜨려서' 두 제스처의 효과가 같았다. 지금은 바람이
+      //     '날려 보내기'라 효과가 다르다 — 제스처 하나에 효과 하나가 유지된다.
+      // 오판하면 화면이 통째로 비므로 기본은 꺼둔다. 후보가 잡힐 때마다 통과/탈락을 전부
+      // 찍어서(잡음과 얼마나 갈리는지) 보고 켤지 정한다.
+      const _clapRise = level - (this._lvlPrev || 0);
+      this._lvlPrev = level;
+      (this._lvlHist || (this._lvlHist = [])).push({t:now, l:level});
+      while(this._lvlHist.length && now - this._lvlHist[0].t > 600) this._lvlHist.shift();
+      if(CLAP_ON && _clapRise > this.CLAP_RISE && now - (this._clapT||0) > this.CLAP_COOL_MS){
+        let prevMax = 0;
+        for(const h of this._lvlHist){
+          const age = now - h.t;
+          if(age >= 40 && age <= this.CLAP_LOOK_MS) prevMax = Math.max(prevMax, h.l);
+        }
+        const quietOK = prevMax < this.CLAP_QUIET;
+        const ok = quietOK && tonalGap && !calBlock;
+        const alive = this.bubbles.filter(b=>!b.dead).length;
+        console.log(ok ? '[clap]' : '[clap?]', {rise:+_clapRise.toFixed(3), prevMax:+prevMax.toFixed(3),
+          quietOK, tonalGap, level:+level.toFixed(3), breathK:+this.breathK.toFixed(2), alive, popped: ok ? alive : 0});
+        if(ok){
+          this._clapT = now;
+          this.bubbles.forEach(b=>{ if(!b.dead) this.killBubble(b, now); });
+        }
+      }
       const breathy = !this.demo && !calBlock && pitch <= 0 && tonalGap && level > this.state.thresh*this.BLOW_GAIN && this._breathFlag;
       // 입김은 세기가 자연히 출렁여서, 한 프레임만 조건을 벗어나도 250ms 누적이 0 으로
       // 초기화되면 사실상 성립하지 않는다(실측: level 0.07~0.29 가 문턱 0.09 를 들락거림).

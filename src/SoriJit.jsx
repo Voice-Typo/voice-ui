@@ -125,6 +125,8 @@ const WIND_GUST_Q  = resolveNum('gust', 0.05, 0.95);
 const WIND_VMAX_Q  = resolveNum('vmax', 4, 160);
 const CLAP_RISE_Q  = resolveNum('claprise', 0.005, 1);
 const CLAP_QUIET_Q = resolveNum('clapquiet', 0.001, 1);
+// ?pend= 모음 전환을 몇 프레임 확인하고 바꿀지. 작을수록 빠르고, 대신 한 프레임 튀는 것에도 반응한다.
+const PEND_N_Q = resolveNum('pend', 1, 30);
 
 // ?mono=mix|L|R|loud — 인식(서버)에 보낼 채널. 기본 mix = (L+R)/2, 기존 동작 그대로.
 // 바이노럴 마이크에서는 다운믹스가 포먼트를 흐릴 수 있어 단일 채널이 나을 수 있다 —
@@ -640,7 +642,11 @@ export default class SoriJit extends React.Component {
   // ── 재타격 분절 · 떨림 상수/로직 (voicetypo_ui BubbleVoiceUI.jsx 에서 이식) ──
   RELEASE_RATIO = 0.68;   // 세그 피크 대비 이 비율 아래로 꺼지면 '골'
   DIP_MS = 48;            // 골이 이만큼(ms) 이어져야 재타격 인정 (비브라토 오분할 방지)
-  PEND_N = 14;            // 모음 전환은 이만큼 연속돼야 인정 (약 230ms, 한 프레임 튐 무시)
+  // 모음 전환은 이만큼 연속돼야 인정 (한 프레임 튀는 것 무시).
+  // 14 프레임 ≈ 233ms 였는데, 서버 확률 평활 200ms 와 합치면 433ms + 네트워크 왕복이라
+  // 모음을 빠르게 바꿀 때 "반 박자 늦다"는 보고가 있었다(2026-12-29 전시 현장).
+  // 8 ≈ 133ms 로 낮추고 ?pend= 로 현장에서 돌려볼 수 있게 했다. 되돌리려면 ?pend=14.
+  PEND_N = (PEND_N_Q != null) ? Math.round(PEND_N_Q) : 8;
   UNREC_MS = 1800;        // 발성 중 인식불가가 이만큼 지속되면 방울이 터짐
   MAX_FORM_MS = 9000;     // 형성이 이보다 길면 강제 확정 (판정 어긋나 붙잡힘 안전망)
   TREM_WIN_MS = 1600;     // 잔떨림 분석 창 (2Hz 도 3주기 넘게 들어가야 반복 검사를 통과한다)
